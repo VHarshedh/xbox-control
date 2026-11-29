@@ -78,6 +78,8 @@ class TestSEC03ProcessAllowlist:
         ):
             hooks.activate()
             assert not hooks.active
+            assert hooks.consume_blocked_process() == "notepad.exe"
+            assert hooks.consume_blocked_process() is None
 
     def test_activation_allowed_for_whitelisted_process(self) -> None:
         hooks = InputHookManager(
@@ -158,6 +160,8 @@ class TestSEC03ProcessAllowlist:
         ):
             hooks.activate()
             assert not hooks.active
+            assert hooks.consume_blocked_process() == "<unknown>"
+            assert hooks.consume_blocked_process() is None
 
     def test_check_foreground_window_auto_deactivates_when_process_name_empty(self) -> None:
         """Capture auto-deactivates when process name cannot be queried (fail closed) (SEC-03)."""

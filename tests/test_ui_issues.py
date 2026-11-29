@@ -311,6 +311,26 @@ class TestUI04RawInputNoDpiDrift:
         assert RAWMOUSE.lLastX.offset == 12
         assert RAWMOUSE.lLastY.offset == 16
 
+    def test_absolute_mouse_delta_conversion_and_baseline_reset(self) -> None:
+        """Absolute Raw Input coordinates convert to relative deltas without initial jump."""
+        hooks = InputHooks()
+        hooks._active = True
+
+        # First absolute sample establishes baseline only (0 delta)
+        hooks._record_absolute_mouse_pos(500, 400)
+        assert hooks.consume_mouse_delta() == (0, 0)
+
+        # Subsequent absolute samples produce relative deltas
+        hooks._record_absolute_mouse_pos(525, 390)
+        hooks._record_absolute_mouse_pos(535, 395)
+        assert hooks.consume_mouse_delta() == (35, -5)
+
+        # Deactivation resets baseline so re-activation doesn't jump
+        hooks.deactivate()
+        hooks._active = True
+        hooks._record_absolute_mouse_pos(100, 100)
+        assert hooks.consume_mouse_delta() == (0, 0)
+
 
 # ── UI-05 Verification ───────────────────────────────────────────────────
 

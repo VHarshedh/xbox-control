@@ -734,6 +734,7 @@ class InputHooks:
         self._wake_requested: bool = False
         self._profile_cycle_requested: bool = False
         self._stick_swap_requested: bool = False
+        self._blocked_process: str | None = None
         self._osk_mode: bool = False
         self._osk_epoch: int = 0
         self._osk_queue: list[str] = []
@@ -745,6 +746,7 @@ class InputHooks:
         self._dx: int = 0
         self._dy: int = 0
         self._last_pt: tuple[int, int] | None = None
+        self._last_abs_pt: tuple[int, int] | None = None
         self._center_pt: tuple[int, int] | None = None
         self._recenter_threshold: int = 150
         self._lbutton: bool = False
@@ -764,6 +766,7 @@ class InputHooks:
         self._raw_hwnd: int = 0
         self._raw_class_atom: int = 0
         self._raw_class_name: str = ""
+        self._raw_input_registered: bool = False
         self._raw_wnd_proc_ref: Any = WNDPROC(self._raw_input_wnd_proc)
 
         # Asynchronous worker queue and thread for offloading heavy Win32 calls (UI-03)
@@ -855,6 +858,13 @@ class InputHooks:
             self._stick_swap_requested = False
             return req
 
+    def consume_blocked_process(self) -> str | None:
+        """Atomically check and consume the last process name blocked by the allowlist."""
+        with self._lock:
+            proc = self._blocked_process
+            self._blocked_process = None
+            return proc
+
     def consume_sensitivity_step(self) -> int:
         """Atomically check and consume pending live sensitivity steps (Ctrl+Up/Down)."""
         with self._lock:
@@ -879,6 +889,7 @@ class InputHooks:
             self._keys_down.clear()
         self._dx = 0
         self._dy = 0
+        self._last_abs_pt = None
         self._wheel_delta = 0
         self._lbutton = False
         self._rbutton = False
@@ -1054,6 +1065,7 @@ class InputHooks:
                     else ""
                 )
                 if not proc_name or proc_name not in self._target_process_allowlist:
+                    self._blocked_process = proc_name or "<unknown>"
                     return
 
             try:
@@ -1061,6 +1073,7 @@ class InputHooks:
                 self._target_hwnd = cur_hwnd
                 self._target_pid = target_pid.value
                 self._dx = self._dy = 0
+                self._last_abs_pt = None
                 self._lbutton = False
                 self._rbutton = False
                 self._mbutton = False
@@ -1363,11 +1376,13 @@ class InputHooks:
                     rid.usUsage = HID_USAGE_GENERIC_MOUSE
                     rid.dwFlags = RIDEV_INPUTSINK
                     rid.hwndTarget = wt.HWND(self._raw_hwnd)
-                    _user32.RegisterRawInputDevices(
-                        ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)
+                    self._raw_input_registered = bool(
+                        _user32.RegisterRawInputDevices(
+                            ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)
+                        )
                     )
         except Exception:
-            pass
+            self._raw_input_registered = False
 
     def _cleanup_raw_input_window(self) -> None:
         """Unregister Raw Input and destroy the sink window on the pump thread (UI-04)."""
@@ -1385,6 +1400,7 @@ class InputHooks:
                 with contextlib.suppress(Exception):
                     _user32.DestroyWindow(wt.HWND(self._raw_hwnd))
                 self._raw_hwnd = 0
+            self._raw_input_registered = False
 
             if self._raw_class_atom and self._raw_class_name:
                 with contextlib.suppress(Exception):
@@ -1422,8 +1438,24 @@ class InputHooks:
                     self._dx += dx
                     self._dy += dy
 
+    def _record_absolute_mouse_pos(self, px: int, py: int) -> None:
+        """Convert absolute pointer coordinates into relative deltas without initial jumps."""
+        with self._lock:
+            if not self._active or self._clutch_active:
+                self._last_abs_pt = None
+                return
+            if self._last_abs_pt is None:
+                self._last_abs_pt = (px, py)
+                return
+            dx = px - self._last_abs_pt[0]
+            dy = py - self._last_abs_pt[1]
+            self._last_abs_pt = (px, py)
+            if dx != 0 or dy != 0:
+                self._dx += dx
+                self._dy += dy
+
     def _handle_raw_input(self, lParam: int) -> None:
-        """Extract relative hardware mouse deltas from WM_INPUT (UI-04)."""
+        """Extract relative or absolute hardware mouse deltas from WM_INPUT (UI-04)."""
         try:
             raw = RAWINPUT()
             size = wt.UINT(ctypes.sizeof(RAWINPUT))
@@ -1436,7 +1468,20 @@ class InputHooks:
             )
             if ret != 0xFFFFFFFF and raw.header.dwType == RIM_TYPEMOUSE:
                 flags = raw.data.mouse.usFlags
-                if not (flags & MOUSE_MOVE_ABSOLUTE):
+                if flags & MOUSE_MOVE_ABSOLUTE:
+                    is_virtual = bool(flags & MOUSE_VIRTUAL_DESKTOP)
+                    width = (
+                        _user32.GetSystemMetrics(SM_CXVIRTUALSCREEN if is_virtual else SM_CXSCREEN)
+                        or 1920
+                    )
+                    height = (
+                        _user32.GetSystemMetrics(SM_CYVIRTUALSCREEN if is_virtual else SM_CYSCREEN)
+                        or 1080
+                    )
+                    px = round(int(raw.data.mouse.lLastX) * width / 65535.0)
+                    py = round(int(raw.data.mouse.lLastY) * height / 65535.0)
+                    self._record_absolute_mouse_pos(px, py)
+                else:
                     self._record_raw_mouse_delta(
                         int(raw.data.mouse.lLastX),
                         int(raw.data.mouse.lLastY),
@@ -1705,6 +1750,7 @@ class InputHooks:
                             self._xbutton2 = False
                             self._dx = 0
                             self._dy = 0
+                            self._last_abs_pt = None
                             self._wheel_delta = 0
                         self._dispatch_win32_call(lambda: _user32.ClipCursor(None))
                     elif wParam in _KEY_UP_MSGS:
@@ -2057,10 +2103,14 @@ def main() -> None:
         tag = "ON  ✓" if now_active else "OFF ✗"
         print(f"  [F8] Capture toggled → {tag}")
 
-    hooks = InputHooks(on_toggle=_on_toggle)
+    hooks = InputHooks(on_toggle=_on_toggle, allow_any_window=True)
 
     try:
         with hooks:
+            print(
+                f"  RawInput sink: {'OK' if hooks._raw_input_registered else 'FAILED'}"
+                f" (hwnd={hooks._raw_hwnd})\n"
+            )
             t0 = time.monotonic()
             while time.monotonic() - t0 < 10.0:
                 time.sleep(0.20)

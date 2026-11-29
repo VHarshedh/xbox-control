@@ -980,6 +980,17 @@ def run_mapper(argv: list[str] | None = None) -> int:
                     except Exception as wake_exc:
                         logger.warning("Error triggering manual wakeup pulse: %s", wake_exc)
 
+                blocked_proc = (
+                    hooks.consume_blocked_process()
+                    if hasattr(hooks, "consume_blocked_process")
+                    else None
+                )
+                if isinstance(blocked_proc, str) and blocked_proc:
+                    print(
+                        f"[BLOCKED] F8 refused for '{blocked_proc}' (not in target allowlist; restart with --allow-any-window)",
+                        flush=True,
+                    )
+
                 active = hooks.active
 
                 # ── State transition detection ──
