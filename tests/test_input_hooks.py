@@ -103,7 +103,7 @@ class TestConcurrencyAndAtomicState:
 
     def test_f8_atomic_state_activation(self) -> None:
         toggled_states: list[bool] = []
-        hooks = InputHooks(on_toggle=lambda st: toggled_states.append(st))
+        hooks = InputHooks(on_toggle=lambda st: toggled_states.append(st), allow_any_window=True)
 
         kbd = KBDLLHOOKSTRUCT()
         kbd.vkCode = VK_F8
@@ -352,7 +352,7 @@ class TestConcurrencyAndAtomicState:
     def test_f8_activation_exception_rolls_back_cleanly(self) -> None:
         """Exception during F8 cursor initialization rolls back active state cleanly (SIL-04)."""
         toggled: list[bool] = []
-        hooks = InputHooks(on_toggle=lambda st: toggled.append(st))
+        hooks = InputHooks(on_toggle=lambda st: toggled.append(st), allow_any_window=True)
         kbd = KBDLLHOOKSTRUCT()
         kbd.vkCode = VK_F8
 
@@ -417,7 +417,7 @@ class TestWin32APIErrorHandlingAndBounds:
         assert hooks._console_ctrl_handler(CTRL_BREAK_EVENT) == 0
 
     def test_getcursorpos_bounds_validation(self) -> None:
-        hooks = InputHooks()
+        hooks = InputHooks(allow_any_window=True)
         kbd = KBDLLHOOKSTRUCT()
         kbd.vkCode = VK_F8
         kbd.flags = 0
