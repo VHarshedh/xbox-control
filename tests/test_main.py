@@ -2067,3 +2067,204 @@ class TestMouseStickRouting:
             # Verify stick writes occurred on ticks 1 and 4, but were skipped during clutch ticks 2 and 3
             assert len(pad_instance.right_joystick.call_args_list) == 2
             assert len(pad_instance.left_joystick.call_args_list) == 2
+
+    def test_exact_zero_stick_return_bypasses_deadband(self) -> None:
+        """Transitioning either stick to exact (0, 0) from < STICK_DEADBAND sends update immediately."""
+        from types import SimpleNamespace
+
+        updates_per_tick: list[int] = []
+
+        class TrackingPad:
+            def __init__(self) -> None:
+                self.report = SimpleNamespace(
+                    sThumbRX=0,
+                    sThumbRY=0,
+                    sThumbLX=0,
+                    sThumbLY=0,
+                    bLeftTrigger=0,
+                    bRightTrigger=0,
+                    wButtons=0,
+                )
+                self.update_calls = 0
+
+            def right_joystick(self, *, x_value: int, y_value: int) -> None:
+                self.report.sThumbRX = x_value
+                self.report.sThumbRY = y_value
+
+            def left_joystick(self, *, x_value: int, y_value: int) -> None:
+                self.report.sThumbLX = x_value
+                self.report.sThumbLY = y_value
+
+            def press_button(self, **kwargs: Any) -> None:
+                pass
+
+            def release_button(self, **kwargs: Any) -> None:
+                pass
+
+            def left_trigger(self, value: int) -> None:
+                pass
+
+            def right_trigger(self, value: int) -> None:
+                pass
+
+            def reset(self) -> None:
+                self.report.sThumbRX = 0
+                self.report.sThumbRY = 0
+                self.report.sThumbLX = 0
+                self.report.sThumbLY = 0
+
+            def update(self) -> None:
+                self.update_calls += 1
+
+            def register_notification(self, cb: Any) -> None:
+                pass
+
+            def unregister_notification(self) -> None:
+                pass
+
+        pad = TrackingPad()
+
+        with (
+            patch("main.verify_system_requirements", return_value=True),
+            patch("vgamepad.VX360Gamepad", return_value=pad),
+            patch("main.InputHookManager") as mock_hooks,
+            patch("main.HighResTimer") as mock_timer,
+            patch("main.WAKEUP_PULSE_TICKS", 0),
+        ):
+            hooks_inst = mock_hooks.return_value
+            hooks_inst.active = True
+            hooks_inst.is_healthy = True
+            hooks_inst.clutch_active = False
+            hooks_inst.is_osk_mode.return_value = False
+            hooks_inst.consume_profile_cycle.return_value = False
+            hooks_inst.consume_stick_swap.return_value = False
+            hooks_inst.consume_wake_pulse.return_value = False
+            hooks_inst.consume_blocked_process.return_value = None
+            hooks_inst.consume_sensitivity_step.return_value = 0
+            hooks_inst.check_foreground_window.return_value = True
+            hooks_inst.consume_mouse_delta.return_value = (0, 0)
+            hooks_inst.get_keys_pressed.return_value = set()
+            hooks_inst.get_mouse_buttons.return_value = (False, False, False, False, False)
+            hooks_inst.consume_wheel_delta.return_value = 0
+
+            # Tick 1: (100, 0), Tick 2: (20, 0) [|20-100|=80 >= 32 -> sent], Tick 3: (0, 0) [|0-20|=20 < 32 -> MUST still send!], Tick 4: steady (0, 0) [skipped]
+            # Tick 5: Left stick (100, 0), Tick 6: Left stick (20, 0), Tick 7: Left stick (0, 0) [MUST send!]
+            right_outputs = [(100, 0), (20, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+            left_outputs = [(0, 0), (0, 0), (0, 0), (0, 0), (100, 0), (20, 0), (0, 0)]
+
+            timer_inst = mock_timer.return_value
+            tick_count = 0
+
+            def fake_wait() -> float:
+                nonlocal tick_count
+                if tick_count > 0:
+                    updates_per_tick.append(pad.update_calls)
+                tick_count += 1
+                if tick_count > 7:
+                    raise KeyboardInterrupt
+                return 0.004
+
+            timer_inst.wait.side_effect = fake_wait
+
+            with (
+                patch("profiles.Profile.compute_left_stick", side_effect=left_outputs),
+                patch("stick_mapper.MouseToStickMapper.step", side_effect=right_outputs),
+                patch("time.sleep"),
+            ):
+                ret = run_mapper(["--profile", "Shooter"])
+                assert ret == 0
+
+            # Init update = 1.
+            # After tick 1: 2; tick 2: 3; tick 3 (right zero-snap): 4; tick 4 (steady 0,0): 4;
+            # tick 5: 5; tick 6: 6; tick 7 (left zero-snap): 7.
+            assert updates_per_tick == [2, 3, 4, 4, 5, 6, 7]
+
+    def test_no_replug_controller_during_active_gameplay(self) -> None:
+        """replug_controller() must never run during active gameplay even when led_number > 0."""
+        with (
+            patch("main.verify_system_requirements", return_value=True),
+            patch("vgamepad.VX360Gamepad") as mock_pad_cls,
+            patch("main.InputHookManager") as mock_hooks,
+            patch("main.HighResTimer") as mock_timer,
+            patch("main.check_xinput_slot_occupied", return_value=False),
+            patch("main.replug_controller", return_value=True) as mock_replug,
+        ):
+            pad_instance = mock_pad_cls.return_value
+
+            def assign_slot_1(cb: Any) -> None:
+                cb(None, None, 0, 0, 1, None)
+
+            pad_instance.register_notification.side_effect = assign_slot_1
+
+            hooks_inst = mock_hooks.return_value
+            hooks_inst.active = True
+            hooks_inst.is_healthy = True
+            hooks_inst.clutch_active = False
+            hooks_inst.is_osk_mode.return_value = False
+            hooks_inst.consume_profile_cycle.return_value = False
+            hooks_inst.consume_stick_swap.return_value = False
+            hooks_inst.consume_wake_pulse.return_value = False
+            hooks_inst.consume_blocked_process.return_value = None
+            hooks_inst.consume_sensitivity_step.return_value = 0
+            hooks_inst.check_foreground_window.return_value = True
+            hooks_inst.consume_mouse_delta.return_value = (0, 0)
+            hooks_inst.get_keys_pressed.return_value = set()
+            hooks_inst.get_mouse_buttons.return_value = (False, False, False, False, False)
+            hooks_inst.consume_wheel_delta.return_value = 0
+
+            timer_inst = mock_timer.return_value
+            tick_count = 0
+
+            def fake_wait() -> float:
+                nonlocal tick_count
+                tick_count += 1
+                if tick_count > 260:
+                    raise KeyboardInterrupt
+                return 0.004
+
+            timer_inst.wait.side_effect = fake_wait
+
+            with patch("time.sleep"):
+                ret = run_mapper(["--profile", "Shooter"])
+                assert ret == 0
+
+            mock_replug.assert_not_called()
+
+        # While inactive, replug_controller() DOES run when Slot 0 becomes free
+        with (
+            patch("main.verify_system_requirements", return_value=True),
+            patch("vgamepad.VX360Gamepad") as mock_pad_cls,
+            patch("main.InputHookManager") as mock_hooks,
+            patch("main.HighResTimer"),
+            patch("main.check_xinput_slot_occupied", return_value=False),
+            patch("main.replug_controller", return_value=True) as mock_replug_idle,
+            patch.object(main._user32, "GetForegroundWindow", return_value=0),
+        ):
+            pad_instance = mock_pad_cls.return_value
+            pad_instance.register_notification.side_effect = lambda cb: cb(None, None, 0, 0, 1, None)
+
+            hooks_inst = mock_hooks.return_value
+            hooks_inst.active = False
+            hooks_inst.is_healthy = True
+            hooks_inst.consume_profile_cycle.return_value = False
+            hooks_inst.consume_stick_swap.return_value = False
+            hooks_inst.consume_wake_pulse.return_value = False
+            hooks_inst.consume_blocked_process.return_value = None
+
+            loop_count = 0
+
+            def fake_sleep(_dur: float) -> None:
+                nonlocal loop_count
+                loop_count += 1
+                if loop_count > 1:
+                    raise KeyboardInterrupt
+
+            with (
+                patch("time.sleep", side_effect=fake_sleep),
+                patch("time.monotonic", side_effect=[0.0, 2.0, 2.0, 2.0, 2.0]),
+            ):
+                ret = run_mapper(["--profile", "Shooter"])
+                assert ret == 0
+
+            mock_replug_idle.assert_called_once()
+

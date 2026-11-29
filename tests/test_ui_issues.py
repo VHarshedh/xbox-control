@@ -171,6 +171,7 @@ class TestUI02CaretBrowsingF7Swallowing:
                 patch("input_hooks.get_process_image_name", return_value=browser),
                 patch.object(input_hooks._user32, "CallNextHookEx") as mock_call_next,
             ):
+                hooks.refresh_foreground_cache()
                 res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd))
                 assert res == 1, f"F7 was not swallowed for browser: {browser}"
                 mock_call_next.assert_not_called()
@@ -201,6 +202,7 @@ class TestUI02CaretBrowsingF7Swallowing:
             patch("input_hooks.get_process_image_name", return_value="notepad.exe"),
             patch.object(input_hooks._user32, "CallNextHookEx", return_value=42) as mock_call_next,
         ):
+            hooks.refresh_foreground_cache()
             res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd))
             assert res == 42
             mock_call_next.assert_called_once()
@@ -286,6 +288,8 @@ class TestUI04RawInputNoDpiDrift:
         """WH_MOUSE_LL swallows pointer movement without generating phantom deltas."""
         hooks = InputHooks()
         hooks._active = True
+        hooks._raw_input_registered = True
+        hooks._raw_input_active_deltas = True
         hooks._center_pt = (960, 540)
 
         ms = MSLLHOOKSTRUCT()
@@ -601,7 +605,9 @@ class TestUI08MouseHWheelAndClutchFocus:
 
             mock_pid.side_effect = fake_pid
 
+            hooks.refresh_foreground_cache()
             res = hooks._keyboard_ll_proc(0, WM_KEYUP, ctypes.addressof(kbd_up))
+            hooks.process_pending_actions()
             assert res == 42
             assert hooks.active is False  # Auto-deactivated!
             assert hooks.clutch_active is False

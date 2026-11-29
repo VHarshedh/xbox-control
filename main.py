@@ -874,6 +874,7 @@ def run_mapper(argv: list[str] | None = None) -> int:
         last_idle_wake_time: float = time.monotonic()
         prev_fg_exe: str = ""
         clutch_engaged: bool = False
+        clutch_ticks: int = 0
         idle_pulse_active: bool = False
         idle_pulse_end_time: float = 0.0
         idle_pulse_has_a: bool = False
@@ -891,7 +892,9 @@ def run_mapper(argv: list[str] | None = None) -> int:
 
         try:
             while not lifecycle.shutdown_event.is_set():
+                hooks.process_pending_actions()
                 if not hooks.is_healthy:
+                    hooks.check_hook_health()
                     logger.error(
                         "Low-level Win32 hook subsystem terminated unexpectedly. Shutting down."
                     )
@@ -1042,6 +1045,7 @@ def run_mapper(argv: list[str] | None = None) -> int:
                             ticks_since_update = 0
                             active_ticks = 0
                             clutch_engaged = False
+                            clutch_ticks = 0
                             idle_pulse_active = False
                             idle_pulse_has_a = False
                             was_osk_mode = False
@@ -1126,6 +1130,7 @@ def run_mapper(argv: list[str] | None = None) -> int:
                             )
                     cur_fg_exe = get_process_image_name(cur_pid.value) if cur_pid.value != 0 else ""
                     browser_focused = cur_fg_exe.lower() in WHITELISTED_BROWSER_EXES
+                    hooks.refresh_foreground_cache(is_browser=browser_focused, is_allowed=True)
                     browser_just_gained_focus = browser_focused and (
                         cur_fg_exe.lower() != prev_fg_exe.lower()
                     )
@@ -1185,6 +1190,7 @@ def run_mapper(argv: list[str] | None = None) -> int:
                             last_controller_state = None
                             ticks_since_update = 0
                             clutch_engaged = True
+                            clutch_ticks = 0
                             overlay.update(
                                 active=True,
                                 clutch=True,
@@ -1194,9 +1200,13 @@ def run_mapper(argv: list[str] | None = None) -> int:
                                 osk_active=bool(hooks.is_osk_mode() is True),
                                 context_label=current_context_label,
                             )
+                        clutch_ticks += 1
+                        if clutch_ticks % 25 == 0:
+                            hooks.refresh_foreground_cache()
                         continue
                     if clutch_engaged:
                         clutch_engaged = False
+                        clutch_ticks = 0
                         overlay.update(
                             active=True,
                             clutch=False,
@@ -1397,9 +1407,29 @@ def run_mapper(argv: list[str] | None = None) -> int:
                         ):
                             state_changed = True
                         else:
-                            # Stick axes: suppress changes below STICK_DEADBAND (< 32 units)
+                            # Stick axes: always transmit exact (0, 0) transitions immediately;
+                            # otherwise suppress changes below STICK_DEADBAND (< 32 units)
+                            right_centered = (
+                                current_state[0] == 0
+                                and current_state[1] == 0
+                                and (
+                                    last_controller_state[0] != 0
+                                    or last_controller_state[1] != 0
+                                )
+                            )
+                            left_centered = (
+                                current_state[2] == 0
+                                and current_state[3] == 0
+                                and (
+                                    last_controller_state[2] != 0
+                                    or last_controller_state[3] != 0
+                                )
+                            )
                             if (
-                                abs(current_state[0] - last_controller_state[0]) >= STICK_DEADBAND
+                                right_centered
+                                or left_centered
+                                or abs(current_state[0] - last_controller_state[0])
+                                >= STICK_DEADBAND
                                 or abs(current_state[1] - last_controller_state[1])
                                 >= STICK_DEADBAND
                                 or abs(current_state[2] - last_controller_state[2])
@@ -1413,32 +1443,6 @@ def run_mapper(argv: list[str] | None = None) -> int:
                         gamepad.update()
                         last_controller_state = current_state
                         ticks_since_update = 0
-
-                    # GAM-04: Hot re-plug if Slot 0 becomes free
-                    if (
-                        isinstance(lifecycle.led_number, int)
-                        and lifecycle.led_number > 0
-                        and active_ticks % 250 == 0
-                        and not check_xinput_slot_occupied(0)
-                        and replug_controller(lifecycle, _on_vigem_notification)
-                    ):
-                        gamepad = lifecycle.gamepad
-                        lifecycle.led_number = 0
-                        lifecycle.slot_warned = False
-                        print(
-                            "[REPLUG] Slot 0 detected free — successfully hot re-plugged into Player 1!",
-                            flush=True,
-                        )
-                        logger.info("Hot re-plugged controller into Slot 0.")
-                        overlay.update(
-                            active=was_active,
-                            clutch=hooks.clutch_active,
-                            profile_name=profile_mgr.current_profile.name,
-                            mouse_stick=get_effective_mouse_stick(),
-                            slot_alert=None,
-                            osk_active=bool(hooks.is_osk_mode() is True),
-                            context_label=current_context_label,
-                        )
 
                     consecutive_tick_errors = 0
 
