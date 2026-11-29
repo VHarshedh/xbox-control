@@ -27,13 +27,22 @@ from driver_check import (
     check_architecture,
     check_python_version,
     check_vgamepad_controller,
+    check_vigembus_driver_version,
     check_vigembus_service,
     check_windows_os,
+    is_admin,
     is_headless_ci,
 )
-from input_hooks import VK_F8, InputHookManager, get_process_image_name
+from input_hooks import (
+    DEFAULT_TARGET_PROCESSES,
+    VK_F8,
+    InputHookManager,
+    get_process_image_name,
+)
+from osk_typer import OskNavigator
+from overlay import StatusOverlay
 from profiles import ProfileManager
-from stick_mapper import TARGET_HZ, HighResTimer, _track_period_released, _winmm
+from stick_mapper import HighResTimer, _get_system_directory, _track_period_released, _winmm
 
 logger = logging.getLogger("vg_mapper")
 
@@ -69,6 +78,11 @@ TICK_ERROR_LOG_INTERVAL_SEC: float = 1.0
 WAKEUP_PULSE_TICKS: int = 10
 WAKEUP_STICK_VALUE: int = 1
 IDLE_WAKE_INTERVAL_SEC: float = 2.0
+IDLE_PULSE_DURATION_SEC: float = 0.040
+STICK_DEADBAND: int = 32
+WHITELISTED_BROWSER_EXES: frozenset[str] = frozenset(
+    {"chrome.exe", "msedge.exe", "brave.exe", "xboxpcapp.exe"}
+)
 
 
 # ── CLI & Profile Name Validation ────────────────────────────────────────
@@ -164,6 +178,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Start with input capture enabled immediately (no F8 needed)",
     )
     parser.add_argument(
+        "--report-hz",
+        type=int,
+        choices=[125, 250],
+        default=125,
+        help="Virtual gamepad report rate in Hz (choices: 125, 250; default: 125 for cloud streaming)",
+    )
+    parser.add_argument(
+        "--no-hud",
+        action="store_true",
+        help="Disable lightweight on-screen status HUD",
+    )
+    parser.add_argument(
+        "--allow-any-window",
+        action="store_true",
+        help="Allow input capture on any foreground window (Warning: May trigger anti-cheat bans in PC games)",
+    )
+    parser.add_argument(
+        "--auto-profile",
+        action="store_true",
+        help="Enable automatic profile switching between Cloud Nav and game profiles based on window title",
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -191,6 +227,7 @@ class AppLifecycle:
         self.hooks: InputHookManager | None = None
         self.timer: HighResTimer | None = None
         self.timer_entered: bool = False
+        self.overlay: StatusOverlay | None = None
         self.shutdown_event = threading.Event()
         self.led_number: int | None = None
         self.slot_warned: bool = False
@@ -265,7 +302,13 @@ class AppLifecycle:
 
             logger.debug("Executing failsafe application cleanup...")
 
-            # 1. Release cursor clipping / locks
+            # 1. Stop status overlay HUD
+            if self.overlay is not None:
+                with contextlib.suppress(Exception):
+                    self.overlay.stop()
+                self.overlay = None
+
+            # 2. Release cursor clipping / locks
             if _user32 is not None:
                 with contextlib.suppress(Exception):
                     _user32.ClipCursor(None)
@@ -333,6 +376,113 @@ class AppLifecycle:
         self.cleanup()
 
 
+_XINPUT_DLL: Any = None
+_XINPUT_LOCK = threading.Lock()
+
+
+def _get_xinput_dll() -> Any:
+    global _XINPUT_DLL
+    if _XINPUT_DLL is not None:
+        return _XINPUT_DLL
+    with _XINPUT_LOCK:
+        if _XINPUT_DLL is not None:
+            return _XINPUT_DLL
+        if sys.platform != "win32":
+            return None
+        for dll_name in ("xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"):
+            try:
+                dll = ctypes.WinDLL(dll_name, winmode=0x00000800)
+                _XINPUT_DLL = dll
+                return _XINPUT_DLL
+            except (TypeError, OSError):
+                try:
+                    sys_dir = _get_system_directory()
+                    dll = ctypes.WinDLL(str(sys_dir / dll_name))
+                    _XINPUT_DLL = dll
+                    return _XINPUT_DLL
+                except Exception:
+                    continue
+    return None
+
+
+def check_xinput_slot_occupied(user_index: int = 0) -> bool:
+    """Check if an XInput controller slot (0-3) is currently occupied (GAM-04)."""
+    if sys.platform != "win32":
+        return False
+    xinput = _get_xinput_dll()
+    if not xinput:
+        return False
+    try:
+        class XINPUT_STATE(ctypes.Structure):
+            _fields_ = [
+                ("dwPacketNumber", wt.DWORD),
+                ("Gamepad", ctypes.c_byte * 12),
+            ]
+
+        state = XINPUT_STATE()
+        xinput.XInputGetState.argtypes = [wt.DWORD, ctypes.c_void_p]
+        xinput.XInputGetState.restype = wt.DWORD
+        res = xinput.XInputGetState(user_index, ctypes.byref(state))
+        return bool(res == 0)  # ERROR_SUCCESS = 0
+    except Exception:
+        return False
+
+
+def replug_controller(lifecycle: AppLifecycle, callback: Any = None) -> bool:
+    """Safely hot re-plug the virtual Xbox 360 controller (GAM-04)."""
+    try:
+        old_gamepad = lifecycle.gamepad
+        if old_gamepad is not None:
+            with contextlib.suppress(Exception):
+                old_gamepad.reset()
+                old_gamepad.update()
+            lifecycle.gamepad = None
+            del old_gamepad
+        time.sleep(0.050)
+        new_gamepad = vg.VX360Gamepad()
+        new_gamepad.reset()
+        new_gamepad.update()
+        lifecycle.gamepad = new_gamepad
+        lifecycle.led_number = 0
+        if callback and hasattr(new_gamepad, "register_notification"):
+            with contextlib.suppress(Exception):
+                new_gamepad.register_notification(callback)
+                lifecycle.vigem_callback = callback
+        return True
+    except Exception as exc:
+        logger.warning("Hot re-plug failed: %s", exc)
+        return False
+
+
+def get_profiles_dir() -> Path:
+    """Resolve profiles directory safely for source, frozen, or package builds (SEC-05)."""
+    # 1. PyInstaller frozen bundle
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        p = Path(sys._MEIPASS) / "profiles"
+        if p.is_dir():
+            return p
+    # 2. Executable parent directory
+    if getattr(sys, "frozen", False):
+        p = Path(sys.executable).parent / "profiles"
+        if p.is_dir():
+            return p
+    # 3. Source directory
+    src_p = Path(__file__).resolve().parent / "profiles"
+    if src_p.is_dir():
+        return src_p
+    # 4. importlib.resources fallback
+    try:
+        import importlib.resources as pkg_resources
+        p = Path(str(pkg_resources.files("profiles")))
+        if (p / "profiles").is_dir():
+            return p / "profiles"
+        if p.is_dir() and any(p.glob("*.json")):
+            return p
+    except Exception:
+        pass
+    return src_p
+
+
 # ── System Verification ──────────────────────────────────────────────────
 
 
@@ -343,12 +493,19 @@ def verify_system_requirements(ci_mode: bool = False, check_controller: bool = T
         ("Architecture", check_architecture()),
         ("Windows OS", check_windows_os()),
         ("ViGEmBus service", check_vigembus_service(ci_mode=ci_mode)),
+        ("ViGEmBus driver version", check_vigembus_driver_version(ci_mode=ci_mode)),
     ]
     if check_controller:
         checks.append(("vgamepad controller", check_vgamepad_controller(ci_mode=ci_mode)))
 
     for label, (ok, detail) in checks:
         if not ok:
+            if label == "ViGEmBus driver version" and "outdated (< 1.22.0)" in detail:
+                print(f"[WARN] {label}:", file=sys.stderr)
+                for line in detail.splitlines():
+                    print(f"       {line}", file=sys.stderr)
+                logger.warning("%s: %s", label, detail)
+                continue
             print(f"[FAIL] {label}:", file=sys.stderr)
             for line in detail.splitlines():
                 print(f"       {line}", file=sys.stderr)
@@ -371,7 +528,28 @@ def run_mapper(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
-    profiles_dir = Path(__file__).parent / "profiles"
+    # SEC-04: Warn if running with elevated privileges
+    if is_admin():
+        print(
+            "[WARN] Security Warning: Running xbox-control with Administrator privileges.\n"
+            "       Elevated input hooks bypass UIPI isolation and can intercept input across\n"
+            "       sensitive administrative windows. Running unprivileged is recommended.",
+            file=sys.stderr,
+        )
+        logger.warning(
+            "Running with Administrator privileges (UIPI bypass risk). Unprivileged execution recommended."
+        )
+
+    # SEC-03: Warn if --allow-any-window is enabled
+    if getattr(args, "allow_any_window", False):
+        print(
+            "[WARN] Security Warning: --allow-any-window specified. Input capture is permitted\n"
+            "       on all foreground windows. Exercise extreme caution with local PC anti-cheat titles.",
+            file=sys.stderr,
+        )
+        logger.warning("--allow-any-window enabled: target process allowlist disabled.")
+
+    profiles_dir = get_profiles_dir()
 
     ci_mode = args.ci or is_headless_ci()
 
@@ -486,6 +664,14 @@ def run_mapper(argv: list[str] | None = None) -> int:
             profile_mgr.current_index = 0
 
     with AppLifecycle() as lifecycle:
+        user_selected_profile: str = profile_mgr.current_profile.name
+        auto_profile_enabled: bool = bool(getattr(args, "auto_profile", False))
+        current_context_label: str | None = None
+        osk_typer = OskNavigator()
+        was_osk_mode: bool = False
+        last_osk_epoch: int | None = None
+        last_auto_profile_time: float = 0.0
+
         # 3. Instantiate Virtual Xbox 360 Controller
         try:
             gamepad = vg.VX360Gamepad()
@@ -495,6 +681,22 @@ def run_mapper(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"[FAIL] Failed to allocate virtual controller: {exc}", file=sys.stderr)
             return 1
+
+        stick_swap_override: bool = False
+
+        def get_effective_mouse_stick() -> str:
+            prof = profile_mgr.current_profile
+            eff = (
+                ("left" if prof.stick_config.mouse_stick == "right" else "right")
+                if stick_swap_override
+                else prof.stick_config.mouse_stick
+            )
+            return "LS" if eff == "left" else "RS"
+
+        def get_current_slot_alert() -> str | None:
+            if isinstance(lifecycle.led_number, int) and lifecycle.led_number > 0:
+                return f"SLOT {lifecycle.led_number} (NOT P1)"
+            return None
 
         _slot_lock = threading.Lock()
 
@@ -513,12 +715,24 @@ def run_mapper(argv: list[str] | None = None) -> int:
                         if not lifecycle.slot_warned:
                             lifecycle.slot_warned = True
                             msg = (
-                                f"[WARNING] Virtual controller assigned to XInput Slot {led_number} "
-                                f"(Player {led_number + 1}). Another controller is occupying Slot 0 "
-                                f"(Player 1); xbox.com/play requires Player 1."
+                                f"[WARNING] [ALERT] Virtual controller assigned to XInput Slot {led_number} "
+                                f"(Player {led_number + 1})!\n"
+                                f"        Slot 0 (Player 1) is currently occupied by another device or ghost controller.\n"
+                                f"        xbox.com/play requires Player 1. Disconnect conflicting controllers to allow\n"
+                                f"        xbox-control to claim Player 1 via automatic hot re-plug."
                             )
                             logger.warning(msg)
                             print(msg, flush=True)
+                            if lifecycle.overlay is not None:
+                                lifecycle.overlay.update(
+                                    active=lifecycle.hooks.active if lifecycle.hooks else False,
+                                    clutch=lifecycle.hooks.clutch_active if lifecycle.hooks else False,
+                                    profile_name=profile_mgr.current_profile.name,
+                                    mouse_stick=get_effective_mouse_stick(),
+                                    slot_alert=f"SLOT {led_number} (NOT P1)",
+                                    osk_active=bool(lifecycle.hooks.is_osk_mode() is True) if lifecycle.hooks else False,
+                                    context_label=current_context_label,
+                                )
 
         if hasattr(gamepad, "register_notification"):
             with contextlib.suppress(Exception):
@@ -532,21 +746,30 @@ def run_mapper(argv: list[str] | None = None) -> int:
         print("    [F8] Toggle Input Capture ON / OFF")
         print("    [F9] Cycle Profiles (Shooter <-> RTS / Menu)")
         print("    [F10] Swap Mouse Stick (Right Stick <-> Left Stick)")
+        print("    [Ctrl+Up/Down] Step Sensitivity Live (+/- 0.005)")
         print("    [Ctrl+C] Clean Exit")
         print("=" * 60)
 
         # 4. Initialize Low-Level Win32 Hooks
         try:
-            hooks = InputHookManager(toggle_key=VK_F8)
+            target_allowlist = (
+                None if getattr(args, "allow_any_window", False) else DEFAULT_TARGET_PROCESSES
+            )
+            hooks = InputHookManager(
+                toggle_key=VK_F8,
+                target_process_allowlist=target_allowlist,
+                allow_any_window=getattr(args, "allow_any_window", False),
+            )
             lifecycle.hooks = hooks
             hooks.start()
         except Exception as exc:
             print(f"[FAIL] Failed to install Win32 input hooks: {exc}", file=sys.stderr)
             return 1
 
-        # 5. Initialize High-Resolution Timer
+        # 5. Initialize High-Resolution Timer (UI-05 configurable report rate)
         try:
-            timer = HighResTimer(TARGET_HZ)
+            report_hz = getattr(args, "report_hz", 125)
+            timer = HighResTimer(report_hz)
             lifecycle.timer = timer
             timer.__enter__()
             lifecycle.timer_entered = True
@@ -554,22 +777,117 @@ def run_mapper(argv: list[str] | None = None) -> int:
             print(f"[FAIL] Failed to initialize high-resolution timer: {exc}", file=sys.stderr)
             return 1
 
+        # 6. Initialize Status Overlay HUD (UI-07)
+        overlay = StatusOverlay(enabled=not getattr(args, "no_hud", False))
+        lifecycle.overlay = overlay
+
+        last_controller_state: tuple[int, int, int, int, int, int, int] | None = None
+        ticks_since_update = 0
+
+        def _sync_auto_profile(is_active: bool) -> None:
+            nonlocal current_context_label
+            nonlocal stick_swap_override
+            nonlocal last_controller_state
+            nonlocal ticks_since_update
+
+            fg_title = hooks.get_foreground_window_title().lower()
+            if "xbox cloud gaming" in fg_title and "play " not in fg_title:
+                target_ctx: str | None = "Dashboard"
+                target_prof_name: str | None = "cloud nav"
+            elif "play " in fg_title and "xbox cloud gaming" in fg_title:
+                target_ctx = "Game"
+                target_prof_name = user_selected_profile
+            else:
+                target_ctx = None
+                target_prof_name = None
+
+            ctx_changed = current_context_label != target_ctx
+            current_context_label = target_ctx
+            prof_changed = False
+
+            if (
+                target_prof_name is not None
+                and profile_mgr.current_profile.name.lower() != target_prof_name.lower()
+            ):
+                for idx, p in enumerate(profile_mgr.profiles):
+                    if p.name.lower() == target_prof_name.lower():
+                        profile_mgr.current_profile.reset_controls(gamepad)
+                        hooks.reset_held_inputs()
+                        stick_swap_override = False
+                        profile_mgr.current_index = idx
+                        gamepad.reset()
+                        gamepad.update()
+                        last_controller_state = None
+                        ticks_since_update = 0
+                        prof_changed = True
+                        action_verb = "Switched to" if target_ctx == "Dashboard" else "Restored"
+                        print(f"[AUTO-PROFILE] {action_verb} {p.name} ({target_ctx})", flush=True)
+                        logger.debug("Auto-profile %s %s (%s)", action_verb.lower(), p.name, target_ctx)
+                        break
+
+            if prof_changed or ctx_changed:
+                overlay.update(
+                    active=is_active,
+                    clutch=hooks.clutch_active if is_active else False,
+                    profile_name=profile_mgr.current_profile.name,
+                    mouse_stick=get_effective_mouse_stick(),
+                    slot_alert=get_current_slot_alert(),
+                    osk_active=bool(hooks.is_osk_mode() is True),
+                    context_label=current_context_label,
+                )
+
+        def _reset_osk_session(*, update_hud: bool) -> None:
+            nonlocal last_controller_state, ticks_since_update
+            osk_typer.reset(gamepad=gamepad)
+            profile_mgr.current_profile.reset_controls(gamepad)
+            profile_mgr.current_profile.mapper.reset()
+            hooks.reset_held_inputs()
+            gamepad.reset()
+            gamepad.update()
+            last_controller_state = None
+            ticks_since_update = 0
+            if update_hud:
+                overlay.update(
+                    active=True,
+                    clutch=False,
+                    profile_name=profile_mgr.current_profile.name,
+                    mouse_stick=get_effective_mouse_stick(),
+                    slot_alert=get_current_slot_alert(),
+                    osk_active=False,
+                    context_label=current_context_label,
+                )
+
+        # UI-01 Integration: when --active is set, initialize cursor centering, clipping, and target hwnd/pid
         if getattr(args, "active", False):
-            with hooks._lock:
-                hooks._active = True
+            if hasattr(hooks, "activate") and callable(hooks.activate):
+                hooks.activate()
+            else:
+                with hooks._lock:
+                    hooks._active = True
 
         was_active = False
         consecutive_tick_errors = 0
         last_tick_error_log = 0.0
-        last_controller_state: tuple[int, int, int, int, int, int, int] | None = None
-        ticks_since_update = 0
         active_ticks = 0
         wakeup_ticks_remaining: int = 0
         wakeup_button_held: bool = False
-        stick_swap_override: bool = False
         last_idle_wake_time: float = time.monotonic()
         prev_fg_exe: str = ""
         clutch_engaged: bool = False
+        idle_pulse_active: bool = False
+        idle_pulse_end_time: float = 0.0
+        idle_pulse_has_a: bool = False
+        last_slot_check: float = 0.0
+
+        overlay.update(
+            active=bool(getattr(args, "active", False)),
+            clutch=False,
+            profile_name=profile_mgr.current_profile.name,
+            mouse_stick=get_effective_mouse_stick(),
+            slot_alert=get_current_slot_alert(),
+            osk_active=bool(hooks.is_osk_mode() is True),
+            context_label=current_context_label,
+        )
 
         try:
             while not lifecycle.shutdown_event.is_set():
@@ -595,12 +913,23 @@ def run_mapper(argv: list[str] | None = None) -> int:
                         hooks.reset_held_inputs()
                         stick_swap_override = False
                         active_prof = profile_mgr.cycle()
+                        if active_prof.name.lower() != "cloud nav":
+                            user_selected_profile = active_prof.name
                         gamepad.reset()
                         gamepad.update()
                         last_controller_state = None
                         ticks_since_update = 0
                         print(f"[PROFILE] {active_prof.name}", flush=True)
                         logger.debug("Switched profile to: %s", active_prof.name)
+                        overlay.update(
+                            active=was_active,
+                            clutch=hooks.clutch_active,
+                            profile_name=active_prof.name,
+                            mouse_stick=get_effective_mouse_stick(),
+                            slot_alert=get_current_slot_alert(),
+                            osk_active=bool(hooks.is_osk_mode() is True),
+                            context_label=current_context_label,
+                        )
                     except Exception as cyc_exc:
                         logger.warning("Error cycling profile: %s", cyc_exc)
 
@@ -626,6 +955,15 @@ def run_mapper(argv: list[str] | None = None) -> int:
                         logger.debug(
                             "Toggled stick swap: effective_mouse_stick=%s", effective_mouse_stick
                         )
+                        overlay.update(
+                            active=was_active,
+                            clutch=hooks.clutch_active,
+                            profile_name=prof.name,
+                            mouse_stick=get_effective_mouse_stick(),
+                            slot_alert=get_current_slot_alert(),
+                            osk_active=bool(hooks.is_osk_mode() is True),
+                            context_label=current_context_label,
+                        )
                     except Exception as swap_exc:
                         logger.warning("Error swapping sticks: %s", swap_exc)
 
@@ -648,6 +986,16 @@ def run_mapper(argv: list[str] | None = None) -> int:
                 if active != was_active:
                     try:
                         if active:
+                            if idle_pulse_active:
+                                with contextlib.suppress(Exception):
+                                    gamepad.release_button(
+                                        button=vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB
+                                    )
+                                    if idle_pulse_has_a:
+                                        gamepad.release_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
+                                    gamepad.update()
+                                idle_pulse_active = False
+                                idle_pulse_has_a = False
                             timer.reset()
                             profile_mgr.current_profile.mapper.reset()
                             wakeup_ticks_remaining = WAKEUP_PULSE_TICKS
@@ -657,6 +1005,15 @@ def run_mapper(argv: list[str] | None = None) -> int:
                             active_ticks = 0
                             print(f"[ON] Profile: {profile_mgr.current_profile.name}", flush=True)
                             logger.debug("Capture activated.")
+                            overlay.update(
+                                active=True,
+                                clutch=False,
+                                profile_name=profile_mgr.current_profile.name,
+                                mouse_stick=get_effective_mouse_stick(),
+                                slot_alert=get_current_slot_alert(),
+                                osk_active=bool(hooks.is_osk_mode() is True),
+                                context_label=current_context_label,
+                            )
                         else:
                             wakeup_ticks_remaining = 0
                             if wakeup_button_held:
@@ -674,9 +1031,23 @@ def run_mapper(argv: list[str] | None = None) -> int:
                             ticks_since_update = 0
                             active_ticks = 0
                             clutch_engaged = False
+                            idle_pulse_active = False
+                            idle_pulse_has_a = False
+                            was_osk_mode = False
+                            last_osk_epoch = None
+                            osk_typer.reset(gamepad=gamepad)
                             last_idle_wake_time = time.monotonic()
                             print("[OFF] Mouse/KB Released", flush=True)
                             logger.debug("Capture deactivated.")
+                            overlay.update(
+                                active=False,
+                                clutch=False,
+                                profile_name=profile_mgr.current_profile.name,
+                                mouse_stick=get_effective_mouse_stick(),
+                                slot_alert=get_current_slot_alert(),
+                                osk_active=bool(hooks.is_osk_mode() is True),
+                                context_label=current_context_label,
+                            )
                     except Exception as trans_exc:
                         logger.warning("Error during state transition: %s", trans_exc)
                     was_active = active
@@ -684,6 +1055,57 @@ def run_mapper(argv: list[str] | None = None) -> int:
                 # ── Inactive idle path: save CPU cycles but keep controller alive in browser ──
                 if not active:
                     now = time.monotonic()
+
+                    # Auto-profile check while inactive
+                    if auto_profile_enabled and (now - last_auto_profile_time >= 2.0):
+                        last_auto_profile_time = now
+                        _sync_auto_profile(is_active=False)
+
+                    # GAM-04: Check if Slot 0 becomes free while inactive and hot re-plug
+                    if (
+                        isinstance(lifecycle.led_number, int)
+                        and lifecycle.led_number > 0
+                        and (now - last_slot_check >= 1.0)
+                    ):
+                        last_slot_check = now
+                        if not check_xinput_slot_occupied(0) and replug_controller(
+                            lifecycle, _on_vigem_notification
+                        ):
+                            gamepad = lifecycle.gamepad
+                            lifecycle.led_number = 0
+                            lifecycle.slot_warned = False
+                            print(
+                                "[REPLUG] Slot 0 detected free — successfully hot re-plugged into Player 1!",
+                                flush=True,
+                            )
+                            logger.info("Hot re-plugged controller into Slot 0.")
+                            overlay.update(
+                                active=False,
+                                clutch=False,
+                                profile_name=profile_mgr.current_profile.name,
+                                mouse_stick=get_effective_mouse_stick(),
+                                slot_alert=None,
+                                osk_active=bool(hooks.is_osk_mode() is True),
+                                context_label=current_context_label,
+                            )
+
+                    # Check if an ongoing non-blocking idle pulse has finished (40 ms duration)
+                    if idle_pulse_active:
+                        if now >= idle_pulse_end_time:
+                            with contextlib.suppress(Exception):
+                                gamepad.release_button(
+                                    button=vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB
+                                )
+                                if idle_pulse_has_a:
+                                    gamepad.release_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
+                                gamepad.update()
+                            idle_pulse_active = False
+                            idle_pulse_has_a = False
+                            last_idle_wake_time = now
+                        time.sleep(0.010)
+                        continue
+
+                    # Query foreground window
                     cur_hwnd = int(_user32.GetForegroundWindow() or 0) if _user32 else 0
                     cur_pid = wt.DWORD(0)
                     if cur_hwnd != 0 and _user32:
@@ -692,21 +1114,21 @@ def run_mapper(argv: list[str] | None = None) -> int:
                                 wt.HWND(cur_hwnd), ctypes.byref(cur_pid)
                             )
                     cur_fg_exe = get_process_image_name(cur_pid.value) if cur_pid.value != 0 else ""
-                    browser_focused = cur_fg_exe in {
-                        "chrome.exe",
-                        "msedge.exe",
-                        "brave.exe",
-                        "opera.exe",
-                        "firefox.exe",
-                    }
-                    browser_just_gained_focus = browser_focused and (cur_fg_exe != prev_fg_exe)
+                    browser_focused = cur_fg_exe.lower() in WHITELISTED_BROWSER_EXES
+                    browser_just_gained_focus = browser_focused and (
+                        cur_fg_exe.lower() != prev_fg_exe.lower()
+                    )
                     prev_fg_exe = cur_fg_exe
 
                     wake_requested = hooks.consume_wake_pulse() is True
+                    # Periodic idle keep-alive strictly restricted to whitelisted browser/Xbox foreground windows
                     should_wake = (
                         wake_requested
                         or browser_just_gained_focus
-                        or (now - last_idle_wake_time >= IDLE_WAKE_INTERVAL_SEC)
+                        or (
+                            browser_focused
+                            and (now - last_idle_wake_time >= IDLE_WAKE_INTERVAL_SEC)
+                        )
                     )
 
                     if should_wake:
@@ -714,13 +1136,14 @@ def run_mapper(argv: list[str] | None = None) -> int:
                             gamepad.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB)
                             if wake_requested:
                                 gamepad.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
+                                idle_pulse_has_a = True
+                            else:
+                                idle_pulse_has_a = False
                             gamepad.update()
-                            time.sleep(0.040)
-                            gamepad.release_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB)
-                            if wake_requested:
-                                gamepad.release_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
-                            gamepad.update()
+                            idle_pulse_active = True
+                            idle_pulse_end_time = now + IDLE_PULSE_DURATION_SEC
                             last_idle_wake_time = now
+
                             if wake_requested:
                                 print(
                                     "[WAKE] Controller wakeup pulse sent to browser (A + L3)",
@@ -734,6 +1157,9 @@ def run_mapper(argv: list[str] | None = None) -> int:
                                 )
                         except Exception as idle_wake_exc:
                             logger.warning("Error during idle controller wakeup: %s", idle_wake_exc)
+                            idle_pulse_active = False
+                            idle_pulse_has_a = False
+
                     time.sleep(0.010)
                     continue
 
@@ -748,14 +1174,85 @@ def run_mapper(argv: list[str] | None = None) -> int:
                             last_controller_state = None
                             ticks_since_update = 0
                             clutch_engaged = True
+                            overlay.update(
+                                active=True,
+                                clutch=True,
+                                profile_name=profile_mgr.current_profile.name,
+                                mouse_stick=get_effective_mouse_stick(),
+                                slot_alert=get_current_slot_alert(),
+                                osk_active=bool(hooks.is_osk_mode() is True),
+                                context_label=current_context_label,
+                            )
                         continue
-                    clutch_engaged = False
+                    if clutch_engaged:
+                        clutch_engaged = False
+                        overlay.update(
+                            active=True,
+                            clutch=False,
+                            profile_name=profile_mgr.current_profile.name,
+                            mouse_stick=get_effective_mouse_stick(),
+                            slot_alert=get_current_slot_alert(),
+                            osk_active=bool(hooks.is_osk_mode() is True),
+                            context_label=current_context_label,
+                        )
 
                     active_ticks += 1
                     if active_ticks % 25 == 0 and not hooks.check_foreground_window():
                         continue
 
+                    # ── Auto-Profile window title check (every ~2 seconds) ──
+                    if auto_profile_enabled and (
+                        active_ticks == 1 or active_ticks % (report_hz * 2) == 0
+                    ):
+                        _sync_auto_profile(is_active=True)
+
+                    # ── OSK Typer Mode handling ──
+                    if hooks.is_osk_mode() is True:
+                        raw_epoch = getattr(hooks, "osk_epoch", None)
+                        cur_epoch = raw_epoch if isinstance(raw_epoch, int) else None
+                        if not was_osk_mode or (
+                            cur_epoch is not None and cur_epoch != last_osk_epoch
+                        ):
+                            was_osk_mode = True
+                            last_osk_epoch = cur_epoch
+                            _reset_osk_session(update_hud=False)
+
+                        for osk_char in hooks.consume_osk_keys():
+                            osk_typer.enqueue_key(osk_char)
+
+                        osk_typer.step(gamepad, dt)
+
+                        if osk_typer.has_submitted():
+                            hooks.set_osk_mode(False)
+                            was_osk_mode = False
+                            _reset_osk_session(update_hud=False)
+
+                        overlay.update(
+                            active=True,
+                            clutch=False,
+                            profile_name=profile_mgr.current_profile.name,
+                            mouse_stick=get_effective_mouse_stick(),
+                            slot_alert=get_current_slot_alert(),
+                            osk_active=bool(hooks.is_osk_mode() is True),
+                            context_label=current_context_label,
+                        )
+                        continue
+                    elif was_osk_mode:
+                        was_osk_mode = False
+                        _reset_osk_session(update_hud=True)
+
                     prof = profile_mgr.current_profile
+
+                    # ── Live sensitivity hotkey check (Ctrl+Up / Ctrl+Down) (GAM-02) ──
+                    sens_step = (
+                        hooks.consume_sensitivity_step()
+                        if hasattr(hooks, "consume_sensitivity_step")
+                        else 0
+                    )
+                    if isinstance(sens_step, int) and sens_step != 0:
+                        new_sens = prof.adjust_sensitivity(sens_step * 0.005)
+                        print(f"[SENS] Live sensitivity adjusted: {new_sens:.3f}", flush=True)
+                        logger.debug("Live sensitivity adjusted to: %s", new_sens)
 
                     # Read all inputs
                     dx, dy = hooks.consume_mouse_delta()
@@ -796,16 +1293,30 @@ def run_mapper(argv: list[str] | None = None) -> int:
                     )
 
                     # C. Route mouse and WASD outputs to joysticks based on effective mouse stick
-                    if effective_mouse_stick == "left":
-                        # In RTS / Menu mode: when mouse is idle in menus, WASD directly drives Left Stick!
-                        # When mouse moves, mouse drives Left Stick, and WASD drives Right Stick for camera panning.
-                        if stick_mx == 0 and stick_my == 0:
+                    if stick_swap_override:
+                        # Runtime F10 stick swap: swap mouse and WASD sticks cleanly (no twitch jumping)
+                        if prof.stick_config.mouse_stick == "right":
+                            lx, ly = stick_mx, stick_my
+                            rx, ry = stick_wx, stick_wy
+                        else:
+                            rx, ry = stick_mx, stick_my
+                            lx, ly = stick_wx, stick_wy
+                        gamepad.left_joystick(x_value=lx, y_value=ly)
+                        gamepad.right_joystick(x_value=rx, y_value=ry)
+                    elif effective_mouse_stick == "left":
+                        if getattr(prof.stick_config, "rts_camera_pan", False):
+                            if stick_mx == 0 and stick_my == 0:
+                                lx = max(-32768, min(32767, stick_mx + stick_wx))
+                                ly = max(-32768, min(32767, stick_my + stick_wy))
+                                rx, ry = 0, 0
+                            else:
+                                lx, ly = stick_mx, stick_my
+                                rx, ry = stick_wx, stick_wy
+                        else:
+                            # GAM-01: Cleanly blend mouse + WASD on Left Stick clamped to [-32768, 32767], Right Stick neutral
                             lx = max(-32768, min(32767, stick_mx + stick_wx))
                             ly = max(-32768, min(32767, stick_my + stick_wy))
                             rx, ry = 0, 0
-                        else:
-                            lx, ly = stick_mx, stick_my
-                            rx, ry = stick_wx, stick_wy
                         gamepad.left_joystick(x_value=lx, y_value=ly)
                         gamepad.right_joystick(x_value=rx, y_value=ry)
                     else:
@@ -850,13 +1361,73 @@ def run_mapper(argv: list[str] | None = None) -> int:
                             int(getattr(rep, "wButtons", 0)),
                         )
                     else:
-                        current_state = (int(rx), int(ry), int(lx), int(ly), 0, 0, 0)
+                        btns = hash(
+                            frozenset(
+                                prof._active_buttons
+                                | (
+                                    {vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB}
+                                    if wakeup_button_held
+                                    else set()
+                                )
+                            )
+                        )
+                        current_state = (int(rx), int(ry), int(lx), int(ly), 0, 0, btns)
 
                     ticks_since_update += 1
-                    if current_state != last_controller_state or ticks_since_update >= 25:
+                    state_changed = False
+                    if last_controller_state is None:
+                        state_changed = True
+                    else:
+                        # Digital buttons and triggers: exact match required
+                        if (
+                            current_state[4] != last_controller_state[4]  # bLeftTrigger
+                            or current_state[5] != last_controller_state[5]  # bRightTrigger
+                            or current_state[6] != last_controller_state[6]  # wButtons
+                        ):
+                            state_changed = True
+                        else:
+                            # Stick axes: suppress changes below STICK_DEADBAND (< 32 units)
+                            if (
+                                abs(current_state[0] - last_controller_state[0]) >= STICK_DEADBAND
+                                or abs(current_state[1] - last_controller_state[1])
+                                >= STICK_DEADBAND
+                                or abs(current_state[2] - last_controller_state[2])
+                                >= STICK_DEADBAND
+                                or abs(current_state[3] - last_controller_state[3])
+                                >= STICK_DEADBAND
+                            ):
+                                state_changed = True
+
+                    if state_changed or ticks_since_update >= 25:
                         gamepad.update()
                         last_controller_state = current_state
                         ticks_since_update = 0
+
+                    # GAM-04: Hot re-plug if Slot 0 becomes free
+                    if (
+                        isinstance(lifecycle.led_number, int)
+                        and lifecycle.led_number > 0
+                        and active_ticks % 250 == 0
+                        and not check_xinput_slot_occupied(0)
+                        and replug_controller(lifecycle, _on_vigem_notification)
+                    ):
+                        gamepad = lifecycle.gamepad
+                        lifecycle.led_number = 0
+                        lifecycle.slot_warned = False
+                        print(
+                            "[REPLUG] Slot 0 detected free — successfully hot re-plugged into Player 1!",
+                            flush=True,
+                        )
+                        logger.info("Hot re-plugged controller into Slot 0.")
+                        overlay.update(
+                            active=was_active,
+                            clutch=hooks.clutch_active,
+                            profile_name=profile_mgr.current_profile.name,
+                            mouse_stick=get_effective_mouse_stick(),
+                            slot_alert=None,
+                            osk_active=bool(hooks.is_osk_mode() is True),
+                            context_label=current_context_label,
+                        )
 
                     consecutive_tick_errors = 0
 
@@ -931,11 +1502,18 @@ def run_mapper(argv: list[str] | None = None) -> int:
             logger.error("Unhandled runtime exception in mapping loop: %s", loop_exc, exc_info=True)
             return 1
         finally:
+            with contextlib.suppress(Exception):
+                overlay.stop()
             print("Releasing virtual controller and Win32 hooks...")
 
     print("Shutdown complete.")
     return 0
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """CLI entry point for xbox-control console script (SEC-05)."""
     sys.exit(run_mapper())
+
+
+if __name__ == "__main__":
+    main()

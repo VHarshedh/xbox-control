@@ -335,6 +335,19 @@ class MouseToStickMapper:
         self._sx = self._sy = 0.0
         self._zero_ticks = 0
 
+    def adjust_sensitivity(self, delta: float) -> float:
+        """Adjust sensitivity live by delta, clamped to [0.005, 1.0] (GAM-02)."""
+        self.sensitivity = max(0.005, min(1.0, round(self.sensitivity + delta, 4)))
+        return self.sensitivity
+
+    def step_sensitivity_up(self, step: float = 0.005) -> float:
+        """Increase sensitivity live by step (default 0.005) (GAM-02)."""
+        return self.adjust_sensitivity(step)
+
+    def step_sensitivity_down(self, step: float = 0.005) -> float:
+        """Decrease sensitivity live by step (default 0.005) (GAM-02)."""
+        return self.adjust_sensitivity(-step)
+
     def step(self, dx: int | float, dy: int | float, dt: float) -> tuple[int, int]:
         """Process one tick of mouse input.
 

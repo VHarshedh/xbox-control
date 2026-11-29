@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -21,6 +22,7 @@ from main import (
     run_mapper,
     validate_profile_name,
 )
+from profiles import ProfileManager
 
 
 class TestProfileNameValidation:
@@ -168,6 +170,13 @@ class TestCLIArgumentParsing:
 
         args2 = parse_args(["--check"])
         assert args2.check is True
+
+    def test_auto_profile_flag(self) -> None:
+        args = parse_args([])
+        assert args.auto_profile is False
+
+        args2 = parse_args(["--auto-profile"])
+        assert args2.auto_profile is True
 
 
 class TestListProfilesAndExecutionCLI:
@@ -1097,19 +1106,19 @@ class TestMouseStickRouting:
                 ret = run_mapper(["--profile", "rts_menu"])
                 assert ret == 0
 
-            # Mouse output must go to left joystick
+            # Mouse and WASD blend cleanly on Left Stick (GAM-01)
             lj_calls = pad_instance.left_joystick.call_args_list
             assert len(lj_calls) >= 1
             first_lj_call = lj_calls[0]
             assert first_lj_call[1]["x_value"] > 0
-            assert first_lj_call[1]["y_value"] == 0
+            assert first_lj_call[1]["y_value"] == 32767
 
-            # WASD output (W = Up) must go to right joystick
+            # Right stick remains neutral (GAM-01)
             rj_calls = pad_instance.right_joystick.call_args_list
             assert len(rj_calls) >= 1
             first_rj_call = rj_calls[0]
             assert first_rj_call[1]["x_value"] == 0
-            assert first_rj_call[1]["y_value"] == 32767
+            assert first_rj_call[1]["y_value"] == 0
 
     def test_mouse_stick_right_routes_mouse_to_right_and_wasd_to_left(self) -> None:
         """When mouse_stick is 'right' (default / Shooter), mouse -> right stick and WASD -> left stick."""
@@ -1291,16 +1300,16 @@ class TestMouseStickRouting:
                 ret = run_mapper(["--profile", "rts_menu"])
                 assert ret == 0
 
-            # Mouse output must go to left joystick (dy=-20 inverted -> positive stick Y)
+            # Mouse and WASD (D = Right) blend cleanly on Left Stick (GAM-01)
             lj_calls = pad_instance.left_joystick.call_args_list
             assert len(lj_calls) >= 1
-            assert lj_calls[0][1]["x_value"] > 0
+            assert lj_calls[0][1]["x_value"] == 32767
             assert lj_calls[0][1]["y_value"] > 0
 
-            # WASD output (D = Right) must go to right joystick
+            # Right stick remains neutral (GAM-01)
             rj_calls = pad_instance.right_joystick.call_args_list
             assert len(rj_calls) >= 1
-            assert rj_calls[0][1]["x_value"] == 32767
+            assert rj_calls[0][1]["x_value"] == 0
             assert rj_calls[0][1]["y_value"] == 0
 
     def test_rts_walk_key_halves_wasd_on_right_joystick(self) -> None:
@@ -1336,7 +1345,13 @@ class TestMouseStickRouting:
 
             timer_inst.wait.side_effect = fake_wait
 
-            with patch("time.sleep"):
+            rts_pan_prof = ProfileManager.load_profile(Path("profiles/rts_menu.json"))
+            object.__setattr__(rts_pan_prof.stick_config, "rts_camera_pan", True)
+
+            with (
+                patch("time.sleep"),
+                patch.object(ProfileManager, "load_profile", return_value=rts_pan_prof),
+            ):
                 ret = run_mapper(["--profile", "rts_menu"])
                 assert ret == 0
 
@@ -1403,9 +1418,11 @@ class TestMouseStickRouting:
             assert rj_calls[0][1]["x_value"] > 0
             assert lj_calls[0][1]["y_value"] == 32767
 
-            # Tick 2 (RTS / Menu after cycle): mouse -> left stick, wasd -> right stick
+            # Tick 2 (RTS / Menu after cycle): mouse + wasd blend on left stick, right stick neutral (GAM-01)
             assert lj_calls[1][1]["x_value"] > 0
-            assert rj_calls[1][1]["y_value"] == 32767
+            assert lj_calls[1][1]["y_value"] == 32767
+            assert rj_calls[1][1]["x_value"] == 0
+            assert rj_calls[1][1]["y_value"] == 0
 
     def test_wakeup_pulse_left_thumb_press_and_release(self) -> None:
         """Verify XUSB_GAMEPAD_LEFT_THUMB is pressed during 10-tick wakeup pulse and released when it ends."""
@@ -1733,9 +1750,11 @@ class TestMouseStickRouting:
             lj_calls = pad_instance.left_joystick.call_args_list
             rj_calls = pad_instance.right_joystick.call_args_list
 
-            # Tick 1 (default RTS): mouse -> LS, wasd -> RS
+            # Tick 1 (default RTS): mouse + wasd blend on LS, RS neutral (GAM-01)
             assert lj_calls[0][1]["x_value"] > 0
-            assert rj_calls[0][1]["y_value"] > 0
+            assert lj_calls[0][1]["y_value"] > 0
+            assert rj_calls[0][1]["x_value"] == 0
+            assert rj_calls[0][1]["y_value"] == 0
 
             # Tick 2: F10 swap resets sticks to (0, 0), then routes mouse -> RS, wasd -> LS
             assert lj_calls[1] == ((), {"x_value": 0, "y_value": 0})
@@ -1743,11 +1762,13 @@ class TestMouseStickRouting:
             assert rj_calls[2][1]["x_value"] > 0
             assert lj_calls[2][1]["y_value"] > 0
 
-            # Tick 4: F10 swap resets sticks to (0, 0), then routes mouse -> LS, wasd -> RS
+            # Tick 4: F10 swap resets sticks to (0, 0), then routes back to LS blend, RS neutral (GAM-01)
             assert lj_calls[4] == ((), {"x_value": 0, "y_value": 0})
             assert rj_calls[4] == ((), {"x_value": 0, "y_value": 0})
             assert lj_calls[5][1]["x_value"] > 0
-            assert rj_calls[5][1]["y_value"] > 0
+            assert lj_calls[5][1]["y_value"] > 0
+            assert rj_calls[5][1]["x_value"] == 0
+            assert rj_calls[5][1]["y_value"] == 0
 
     def test_f10_stick_swap_override_resets_on_f9_profile_cycle(self) -> None:
         """Verify that stick_swap_override is reset to False when cycling profiles via F9."""
@@ -1865,11 +1886,21 @@ class TestMouseStickRouting:
 
     def test_inactive_idle_heartbeat_pulses_controller(self) -> None:
         """Verify that inactive loop periodically pulses LEFT_THUMB to keep controller alive in browser."""
+
+        def set_pid(hwnd: Any, pid_ref: Any) -> int:
+            pid_obj = getattr(pid_ref, "_obj", getattr(pid_ref, "contents", None))
+            if pid_obj is not None:
+                pid_obj.value = 1234
+            return 1
+
         with (
             patch("main.verify_system_requirements", return_value=True),
             patch("vgamepad.VX360Gamepad") as mock_pad_cls,
             patch("main.InputHookManager") as mock_hooks,
             patch("main.HighResTimer") as mock_timer,
+            patch("main.get_process_image_name", return_value="chrome.exe"),
+            patch.object(main._user32, "GetForegroundWindow", return_value=1234),
+            patch.object(main._user32, "GetWindowThreadProcessId", side_effect=set_pid),
         ):
             pad_instance = mock_pad_cls.return_value
             hooks_inst = mock_hooks.return_value
@@ -1887,7 +1918,7 @@ class TestMouseStickRouting:
                     raise KeyboardInterrupt
 
             with patch("time.sleep", side_effect=fake_sleep), patch("time.monotonic") as mock_mono:
-                mock_mono.side_effect = [0.0, 0.0, 2.5, 2.5, 5.0, 5.0]
+                mock_mono.side_effect = [0.0, 0.0, 2.5, 2.6, 5.0, 5.0]
                 ret = run_mapper(["--profile", "Shooter"])
                 assert ret == 0
 

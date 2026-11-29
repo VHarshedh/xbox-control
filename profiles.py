@@ -183,7 +183,7 @@ _UNSUPPORTED_CONTROLLER_TOKENS: frozenset[str] = frozenset(
 
 INV_SQRT2: float = 1.0 / math.sqrt(2.0)
 
-MIN_BUTTON_HOLD_TICKS: int = 6
+MIN_BUTTON_HOLD_TICKS: int = 10
 _WHEEL_HOLD_TICKS: int = 8
 _WHEEL_GAP_TICKS: int = 6
 
@@ -395,6 +395,7 @@ class StickConfig:
     smoothing_alpha: float
     invert_y: bool = False
     mouse_stick: str = "right"
+    rts_camera_pan: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.mouse_stick, str):
@@ -711,13 +712,20 @@ class Profile:
                     active_buttons.add(tgt)
 
         # ── Commit triggers ──
+        # Optional analog trigger half-press scaling via walk_key (50% LT/RT for racing games) (GAM-03)
+        trigger_scale = (
+            0.5 if (self.wasd.walk_key is not None and self.wasd.walk_key in keys) else 1.0
+        )
+        lt_val = int(255 * trigger_scale) if lt_active else 0
+        rt_val = int(255 * trigger_scale) if rt_active else 0
+
         if self._uses_lt:
-            gamepad.left_trigger(value=255 if lt_active else 0)
+            gamepad.left_trigger(value=lt_val)
         else:
             gamepad.left_trigger(value=0)
 
         if self._uses_rt:
-            gamepad.right_trigger(value=255 if rt_active else 0)
+            gamepad.right_trigger(value=rt_val)
         else:
             gamepad.right_trigger(value=0)
 
@@ -727,6 +735,18 @@ class Profile:
                 gamepad.press_button(button=btn)
             else:
                 gamepad.release_button(button=btn)
+
+    def adjust_sensitivity(self, delta: float) -> float:
+        """Adjust mapper sensitivity live (GAM-02)."""
+        return self.mapper.adjust_sensitivity(delta)
+
+    def step_sensitivity_up(self, step: float = 0.005) -> float:
+        """Increase mapper sensitivity live (GAM-02)."""
+        return self.mapper.step_sensitivity_up(step)
+
+    def step_sensitivity_down(self, step: float = 0.005) -> float:
+        """Decrease mapper sensitivity live (GAM-02)."""
+        return self.mapper.step_sensitivity_down(step)
 
     def reset_controls(self, gamepad: vg.VX360Gamepad) -> None:
         """Release all mapped buttons and triggers on the virtual gamepad."""
@@ -939,6 +959,7 @@ class ProfileManager:
             "smoothing_alpha",
             "invert_y",
             "mouse_stick",
+            "rts_camera_pan",
         }
         unexpected_stick = set(raw_stick.keys()) - allowed_stick_keys
         if unexpected_stick:
@@ -1000,6 +1021,16 @@ class ProfileManager:
         else:
             mouse_stick = "right"
 
+        if "rts_camera_pan" in raw_stick:
+            raw_pan = raw_stick["rts_camera_pan"]
+            if not isinstance(raw_pan, bool):
+                raise ValueError(
+                    f"Profile {resolved_path}: 'rts_camera_pan' must be a boolean (true/false), got {type(raw_pan).__name__}."
+                )
+            rts_camera_pan = raw_pan
+        else:
+            rts_camera_pan = False
+
         if sensitivity <= 0 or sensitivity > 100.0:
             raise ValueError(f"Profile {path}: sensitivity must be > 0 and <= 100.0.")
         if curve_exponent <= 0 or curve_exponent > 10.0:
@@ -1019,6 +1050,7 @@ class ProfileManager:
             smoothing_alpha=smoothing_alpha,
             invert_y=invert_y,
             mouse_stick=mouse_stick,
+            rts_camera_pan=rts_camera_pan,
         )
 
         # ── WASD left stick config ──

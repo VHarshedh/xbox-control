@@ -58,3 +58,22 @@ class TestVGamepadCompat:
         ret = safe_connect(None)
         assert ret == api.VIGEM_ERRORS.VIGEM_ERROR_NONE
         success_orig.assert_called_once_with(None)
+
+    def test_setup_skips_when_not_headless_ci(self) -> None:
+        """In production runs where CI env vars are absent, setup_vgamepad_safe_import skips."""
+        with (
+            patch.object(vgamepad_compat, "is_headless_ci", return_value=False),
+            patch("platform.system", return_value="Windows"),
+        ):
+            assert vgamepad_compat.setup_vgamepad_safe_import(force=False) is False
+
+    def test_is_headless_ci_detection(self) -> None:
+        """Verify is_headless_ci detects CI, GITHUB_ACTIONS, and VGAMEPAD_SKIP_VIGEMBUS_INSTALL."""
+        with patch.dict(vgamepad_compat.os.environ, {"CI": "true"}, clear=True):
+            assert vgamepad_compat.is_headless_ci() is True
+        with patch.dict(vgamepad_compat.os.environ, {"GITHUB_ACTIONS": "1"}, clear=True):
+            assert vgamepad_compat.is_headless_ci() is True
+        with patch.dict(vgamepad_compat.os.environ, {"VGAMEPAD_SKIP_VIGEMBUS_INSTALL": "1"}, clear=True):
+            assert vgamepad_compat.is_headless_ci() is True
+        with patch.dict(vgamepad_compat.os.environ, {}, clear=True):
+            assert vgamepad_compat.is_headless_ci() is False

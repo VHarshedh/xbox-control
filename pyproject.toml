@@ -12,6 +12,9 @@ dependencies = [
     "vgamepad>=0.2.0,<0.3.0",
 ]
 
+[project.scripts]
+xbox-control = "main:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",

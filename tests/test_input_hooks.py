@@ -25,6 +25,13 @@ from input_hooks import (
     LLKHF_LOWER_IL_INJECTED,
     LLMHF_LOWER_IL_INJECTED,
     MSLLHOOKSTRUCT,
+    RAWINPUT,
+    RAWINPUTDEVICE,
+    RAWINPUTHEADER,
+    RAWMOUSE,
+    VK_BACK,
+    VK_ESCAPE,
+    VK_F6,
     VK_F7,
     VK_F8,
     VK_F9,
@@ -32,7 +39,13 @@ from input_hooks import (
     VK_F11,
     VK_LWIN,
     VK_OEM_3,
+    VK_OEM_7,
+    VK_OEM_COMMA,
+    VK_OEM_MINUS,
+    VK_OEM_PERIOD,
+    VK_RETURN,
     VK_RWIN,
+    VK_SPACE,
     VK_TAB,
     WM_KEYDOWN,
     WM_KEYUP,
@@ -488,18 +501,18 @@ class TestEdgeCasesMessageProcessing:
         assert hooks.consume_wheel_delta() == -120
 
     def test_mouse_horizontal_wheel_extraction(self) -> None:
-        """Horizontal wheel scroll delta (WM_MOUSEHWHEEL) extracted via bitwise logic."""
+        """Horizontal wheel scroll delta (WM_MOUSEHWHEEL) is ignored per UI-08."""
         hooks = InputHooks()
         hooks._active = True
 
         ms = MSLLHOOKSTRUCT()
         ms.flags = 0
 
-        # Positive horizontal delta (+120)
+        # Positive horizontal delta (+120) is swallowed without accumulation
         ms.mouseData = 120 << 16
         res = hooks._mouse_ll_proc(0, input_hooks.WM_MOUSEHWHEEL, ctypes.addressof(ms))
         assert res == 1
-        assert hooks.consume_wheel_delta() == 120
+        assert hooks.consume_wheel_delta() == 0
 
     def test_custom_passthrough_keys_configuration(self) -> None:
         """Constructor properly accepts and applies custom passthrough keys."""
@@ -630,6 +643,7 @@ class TestMouseTrackingAndRecentering:
     """Validate mouse delta tracking, baseline progression, and cursor recentering."""
 
     def test_mouse_movement_relative_delta_progression(self) -> None:
+        """WM_MOUSEMOVE is swallowed O(1) by WH_MOUSE_LL (UI-04) while Raw Input records deltas."""
         hooks = InputHooks()
         hooks._active = True
         hooks._center_pt = (100, 100)
@@ -638,43 +652,28 @@ class TestMouseTrackingAndRecentering:
         ms = MSLLHOOKSTRUCT()
         ms.flags = 0
 
-        # Step 1: Move from center (100, 100) by +10 in X
+        # Step 1: WH_MOUSE_LL swallows pointer movement without drift
         ms.pt.x = 110
         ms.pt.y = 100
-        hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms))
+        res = hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms))
+        assert res == 1
+        dx, dy = hooks.consume_mouse_delta()
+        assert dx == 0
+        assert dy == 0
+
+        # Step 2: Raw Input accumulates hardware deltas
+        hooks._record_raw_mouse_delta(10, 0)
         dx1, dy1 = hooks.consume_mouse_delta()
         assert dx1 == 10
         assert dy1 == 0
-        assert hooks._last_pt == (100, 100)
 
-        # Step 2: Move from center by +15 in X
-        ms.pt.x = 115
-        ms.pt.y = 100
-        hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms))
+        hooks._record_raw_mouse_delta(15, -5)
         dx2, dy2 = hooks.consume_mouse_delta()
         assert dx2 == 15
-        assert dy2 == 0
-        assert hooks._last_pt == (100, 100)
-
-        # Step 3: Reverse direction: move from center by -5 in X
-        ms.pt.x = 95
-        ms.pt.y = 100
-        hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms))
-        dx3, dy3 = hooks.consume_mouse_delta()
-        assert dx3 == -5
-        assert dy3 == 0
-        assert hooks._last_pt == (100, 100)
-
-        # Step 4: Stationary event (at center 100, 100) -> delta must be 0
-        ms.pt.x = 100
-        ms.pt.y = 100
-        hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms))
-        dx4, dy4 = hooks.consume_mouse_delta()
-        assert dx4 == 0
-        assert dy4 == 0
-        assert hooks._last_pt == (100, 100)
+        assert dy2 == -5
 
     def test_cursor_recentering_when_threshold_exceeded(self) -> None:
+        """WH_MOUSE_LL swallows pointer movement in O(1) time without blocking calls (UI-03)."""
         hooks = InputHooks()
         hooks._active = True
         hooks._center_pt = (960, 540)
@@ -685,7 +684,7 @@ class TestMouseTrackingAndRecentering:
         ms.flags = 0
 
         with patch.object(input_hooks._user32, "SetCursorPos") as mock_set_cursor:
-            # Move by 50 px relative to center: return 1 swallows movement and keeps cursor anchored
+            # Move relative to center: return 1 swallows movement without SetCursorPos in hook callback
             ms.pt.x = 1010
             ms.pt.y = 540
             res = hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms))
@@ -693,19 +692,8 @@ class TestMouseTrackingAndRecentering:
             mock_set_cursor.assert_not_called()
             assert hooks._last_pt == (960, 540)
             dx1, dy1 = hooks.consume_mouse_delta()
-            assert dx1 == 50
+            assert dx1 == 0
             assert dy1 == 0
-
-            # Large movement relative to center: remains anchored at center without SetCursorPos
-            ms.pt.x = 1130
-            ms.pt.y = 540
-            res = hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms))
-            assert res == 1
-            mock_set_cursor.assert_not_called()
-            assert hooks._last_pt == (960, 540)
-            dx2, dy2 = hooks.consume_mouse_delta()
-            assert dx2 == 170
-            assert dy2 == 0
 
     def test_stop_unclips_cursor(self) -> None:
         hooks = InputHooks()
@@ -953,7 +941,7 @@ class TestWindowSwitchAndPreCaptureKeys:
         def _on_toggle(st: bool) -> None:
             toggled.append(st)
 
-        hooks = InputHooks(on_toggle=_on_toggle)
+        hooks = InputHooks(on_toggle=_on_toggle, allow_any_window=True)
 
         # Inactive or target_hwnd == 0 always returns True
         assert hooks.check_foreground_window() is True
@@ -975,7 +963,7 @@ class TestWindowSwitchAndPreCaptureKeys:
             assert toggled == [False]
 
     def test_f8_activation_records_target_hwnd(self) -> None:
-        hooks = InputHooks()
+        hooks = InputHooks(allow_any_window=True)
         kbd = KBDLLHOOKSTRUCT()
         kbd.vkCode = input_hooks.VK_F8
         kbd.flags = 0
@@ -1004,6 +992,7 @@ class TestWindowSwitchAndPreCaptureKeys:
         with (
             patch.object(input_hooks._user32, "GetForegroundWindow", return_value=0x3000),
             patch.object(input_hooks._user32, "GetWindowThreadProcessId", side_effect=fake_pid),
+            patch("input_hooks.get_process_image_name", return_value="chrome.exe"),
         ):
             assert hooks.check_foreground_window() is True
             assert hooks.active is True
@@ -1055,6 +1044,7 @@ class TestWindowSwitchAndPreCaptureKeys:
         with (
             patch.object(input_hooks._user32, "GetForegroundWindow", return_value=0x2500),
             patch.object(input_hooks._user32, "GetWindowThreadProcessId", side_effect=fake_pid),
+            patch("input_hooks.get_process_image_name", return_value="chrome.exe"),
         ):
             assert hooks.check_foreground_window() is True
             assert hooks.active is True
@@ -1088,6 +1078,7 @@ class TestWindowSwitchAndPreCaptureKeys:
         with (
             patch.object(input_hooks._user32, "GetForegroundWindow", return_value=0x5000),
             patch.object(input_hooks._user32, "GetWindowThreadProcessId", side_effect=fake_pid),
+            patch("input_hooks.get_process_image_name", return_value="chrome.exe"),
         ):
             assert hooks.check_foreground_window() is True
             assert hooks.active is True
@@ -1262,3 +1253,338 @@ class TestWindowSwitchAndPreCaptureKeys:
             assert hooks.active is False
             assert hooks.clutch_active is False
             assert toggled_states == [False]
+
+
+class TestTrack1HookLifecycleAndRawInput:
+    """Test suite specifically verifying UI-01, UI-02, UI-03, UI-04, UI-08 fixes."""
+
+    def test_ui01_activate_public_method(self) -> None:
+        """UI-01: activate() sets center_pt, target_hwnd/pid, monitor_rc, and clips cursor."""
+        toggled: list[bool] = []
+        hooks = InputHooks(on_toggle=lambda st: toggled.append(st))
+
+        def fake_metrics(n: int) -> int:
+            if n in (0, 78):
+                return 1920
+            if n in (1, 79):
+                return 1080
+            return 0
+
+        def fake_pid(hwnd: Any, pid_ref: Any) -> int:
+            getattr(pid_ref, "_obj", pid_ref).value = 12345
+            return 1
+
+        with (
+            patch.object(input_hooks._user32, "GetForegroundWindow", return_value=12345),
+            patch.object(input_hooks._user32, "GetWindowThreadProcessId", side_effect=fake_pid),
+            patch("input_hooks.get_process_image_name", return_value="chrome.exe"),
+            patch.object(input_hooks._user32, "GetSystemMetrics", side_effect=fake_metrics),
+            patch.object(input_hooks._user32, "SetCursorPos", return_value=True) as mock_set_cursor,
+            patch.object(input_hooks._user32, "ClipCursor", return_value=True) as mock_clip,
+            patch.object(input_hooks._user32, "GetCursorPos", return_value=False),
+        ):
+            hooks.activate()
+
+        assert hooks.active is True
+        assert hooks._target_hwnd == 12345
+        assert hooks._center_pt == (960, 540)
+        assert hooks._last_pt == (960, 540)
+        mock_set_cursor.assert_called_with(960, 540)
+        mock_clip.assert_called_once()
+        assert toggled == [True]
+
+    def test_ui02_f7_swallowed_when_browser_in_foreground(self) -> None:
+        """UI-02: F7 is swallowed (return 1) when browser is foreground even if capture is inactive."""
+        hooks = InputHooks()
+        hooks._active = False
+
+        kbd = KBDLLHOOKSTRUCT(vkCode=VK_F7, flags=0)
+
+        # 1. When Chrome is foreground: F7 must be swallowed (return 1)
+        with (
+            patch.object(input_hooks._user32, "GetForegroundWindow", return_value=111),
+            patch.object(input_hooks._user32, "GetWindowThreadProcessId") as mock_pid,
+            patch("input_hooks.get_process_image_name", return_value="chrome.exe"),
+        ):
+
+            def set_pid(hwnd: Any, pid_ref: Any) -> int:
+                pid_obj = getattr(pid_ref, "_obj", getattr(pid_ref, "contents", None))
+                if pid_obj is not None:
+                    pid_obj.value = 1111
+                return 1
+
+            mock_pid.side_effect = set_pid
+
+            res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd))
+            assert res == 1  # Swallowed!
+            assert hooks.consume_wake_pulse() is True
+            hooks._keyboard_ll_proc(0, WM_KEYUP, ctypes.addressof(kbd))
+
+        # 2. When Edge is foreground: F7 must be swallowed
+        with (
+            patch.object(input_hooks._user32, "GetForegroundWindow", return_value=222),
+            patch.object(input_hooks._user32, "GetWindowThreadProcessId") as mock_pid,
+            patch("input_hooks.get_process_image_name", return_value="msedge.exe"),
+        ):
+            mock_pid.side_effect = set_pid
+            res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd))
+            assert res == 1
+            assert hooks.consume_wake_pulse() is True
+            hooks._keyboard_ll_proc(0, WM_KEYUP, ctypes.addressof(kbd))
+
+        # 3. When Brave is foreground: F7 must be swallowed
+        with (
+            patch.object(input_hooks._user32, "GetForegroundWindow", return_value=333),
+            patch.object(input_hooks._user32, "GetWindowThreadProcessId") as mock_pid,
+            patch("input_hooks.get_process_image_name", return_value="brave.exe"),
+        ):
+            mock_pid.side_effect = set_pid
+            res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd))
+            assert res == 1
+            assert hooks.consume_wake_pulse() is True
+            hooks._keyboard_ll_proc(0, WM_KEYUP, ctypes.addressof(kbd))
+
+        # 4. When non-browser (e.g. notepad.exe) is foreground: F7 passes through
+        with (
+            patch.object(input_hooks._user32, "GetForegroundWindow", return_value=444),
+            patch.object(input_hooks._user32, "GetWindowThreadProcessId") as mock_pid,
+            patch("input_hooks.get_process_image_name", return_value="notepad.exe"),
+            patch.object(input_hooks._user32, "CallNextHookEx", return_value=42),
+        ):
+            mock_pid.side_effect = set_pid
+            res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd))
+            assert res == 42  # Passed through!
+            assert hooks.consume_wake_pulse() is True
+            hooks._keyboard_ll_proc(0, WM_KEYUP, ctypes.addressof(kbd))
+
+    def test_ui03_o1_callbacks_and_worker_dispatch(self) -> None:
+        """UI-03: Heavy Win32 calls are offloaded to worker thread when alive."""
+        hooks = InputHooks()
+        executed: list[str] = []
+
+        # When worker thread is alive
+        mock_worker = MagicMock()
+        mock_worker.is_alive.return_value = True
+        hooks._worker_thread = mock_worker
+
+        hooks._dispatch_win32_call(lambda: executed.append("win32_call"))
+        assert executed == []  # Not executed synchronously!
+        assert hooks._work_queue.qsize() == 1
+
+        # Draining queue executes task
+        task = hooks._work_queue.get_nowait()
+        assert task is not None
+        task()
+        assert executed == ["win32_call"]
+
+    def test_ui04_raw_input_delta_accumulation(self) -> None:
+        """UI-04: Raw Input collects hardware deltas, suppressed when inactive or clutching."""
+        hooks = InputHooks()
+
+        # Inactive: deltas ignored
+        hooks._record_raw_mouse_delta(10, 20)
+        assert hooks.consume_mouse_delta() == (0, 0)
+
+        # Active: deltas recorded
+        hooks._active = True
+        hooks._record_raw_mouse_delta(5, -8)
+        hooks._record_raw_mouse_delta(12, 4)
+        assert hooks.consume_mouse_delta() == (17, -4)
+        assert hooks.consume_mouse_delta() == (0, 0)
+
+        # Clutch active: deltas suppressed
+        hooks._clutch_active = True
+        hooks._record_raw_mouse_delta(30, 40)
+        assert hooks.consume_mouse_delta() == (0, 0)
+
+    def test_ui04_structure_layouts(self) -> None:
+        """UI-04: RAWINPUT structs match Win32 ABI specifications."""
+        is_64bit = ctypes.sizeof(ctypes.c_void_p) == 8
+        expected_header_size = 24 if is_64bit else 16
+        expected_rawinput_size = 48 if is_64bit else 40
+
+        assert ctypes.sizeof(RAWINPUTDEVICE) == (16 if is_64bit else 12)
+        assert ctypes.sizeof(RAWINPUTHEADER) == expected_header_size
+        assert ctypes.sizeof(RAWMOUSE) == 24
+        assert ctypes.sizeof(RAWINPUT) == expected_rawinput_size
+        assert RAWMOUSE.lLastX.offset == 12
+        assert RAWMOUSE.lLastY.offset == 16
+
+    def test_ui08_clutch_release_focus_loss_auto_deactivates(self) -> None:
+        """UI-08: Releasing clutch after clicking another window deactivates capture without re-clipping."""
+        hooks = InputHooks()
+        hooks._active = True
+        hooks._target_hwnd = 1000
+        hooks._target_pid = 2000
+        hooks._center_pt = (960, 540)
+        hooks._clutch_active = True
+        hooks._clutch_held = True
+
+        kbd_up = KBDLLHOOKSTRUCT(vkCode=VK_OEM_3, flags=0)
+
+        def fake_proc_name(pid: int) -> str:
+            if pid == 2000:
+                return "chrome.exe"
+            return "notepad.exe"
+
+        # Foreground window shifted to an untargeted app (hwnd 5555, pid 6666, notepad.exe)
+        with (
+            patch.object(input_hooks._user32, "GetForegroundWindow", return_value=5555),
+            patch.object(input_hooks._user32, "GetWindowThreadProcessId") as mock_pid,
+            patch("input_hooks.get_process_image_name", side_effect=fake_proc_name),
+            patch.object(input_hooks._user32, "SetCursorPos") as mock_set_cursor,
+            patch.object(input_hooks._user32, "ClipCursor"),
+            patch.object(input_hooks._user32, "CallNextHookEx", return_value=42),
+        ):
+
+            def set_pid(hwnd: Any, pid_ref: Any) -> int:
+                pid_obj = getattr(pid_ref, "_obj", getattr(pid_ref, "contents", None))
+                if pid_obj is not None:
+                    pid_obj.value = 6666
+                return 1
+
+            mock_pid.side_effect = set_pid
+
+            res = hooks._keyboard_ll_proc(0, WM_KEYUP, ctypes.addressof(kbd_up))
+            assert res == 42  # Capture was deactivated, passed to next hook
+            assert hooks.active is False  # Auto-deactivated!
+            assert hooks.clutch_active is False
+            mock_set_cursor.assert_not_called()  # Did NOT re-center onto wrong window!
+
+
+class TestOskModeHooks:
+    """Validate F6 OSK mode toggling, key queuing, and Escape dismissal."""
+
+    def test_f6_toggle_when_active(self) -> None:
+        hooks = InputHooks()
+        hooks._active = True
+        assert hooks.is_osk_mode() is False
+
+        kbd_f6 = KBDLLHOOKSTRUCT(vkCode=VK_F6, flags=0)
+
+        # First press: turns OSK mode ON and swallows (return 1)
+        res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd_f6))
+        assert res == 1
+        assert hooks.is_osk_mode() is True
+
+        # Key up
+        hooks._keyboard_ll_proc(0, WM_KEYUP, ctypes.addressof(kbd_f6))
+        assert hooks.is_osk_mode() is True
+
+        # Add a test key to queue
+        hooks._osk_queue.append("test")
+
+        # Second press: turns OSK mode OFF, clears queue, swallows (return 1)
+        res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd_f6))
+        assert res == 1
+        assert hooks.is_osk_mode() is False
+        assert hooks.consume_osk_keys() == []
+
+    def test_f6_passthrough_when_inactive(self) -> None:
+        hooks = InputHooks()
+        hooks._active = False
+        kbd_f6 = KBDLLHOOKSTRUCT(vkCode=VK_F6, flags=0)
+
+        with patch("input_hooks._user32.CallNextHookEx", return_value=99):
+            res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd_f6))
+            assert res == 99
+            assert hooks.is_osk_mode() is False
+
+    def test_osk_key_swallowing_and_queuing(self) -> None:
+        hooks = InputHooks()
+        hooks._active = True
+        hooks.set_osk_mode(True)
+
+        # Press 'A' -> 'a'
+        kbd_a = KBDLLHOOKSTRUCT(vkCode=ord("A"), flags=0)
+        res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd_a))
+        assert res == 1
+        hooks._keyboard_ll_proc(0, WM_KEYUP, ctypes.addressof(kbd_a))
+
+        # Press '1' -> '1'
+        kbd_1 = KBDLLHOOKSTRUCT(vkCode=ord("1"), flags=0)
+        res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd_1))
+        assert res == 1
+
+        # Press Space -> ' '
+        kbd_space = KBDLLHOOKSTRUCT(vkCode=VK_SPACE, flags=0)
+        res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd_space))
+        assert res == 1
+
+        # Press Backspace -> '\b'
+        kbd_back = KBDLLHOOKSTRUCT(vkCode=VK_BACK, flags=0)
+        res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd_back))
+        assert res == 1
+
+        # Press Return -> '\r'
+        kbd_ret = KBDLLHOOKSTRUCT(vkCode=VK_RETURN, flags=0)
+        res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd_ret))
+        assert res == 1
+
+        # Press OEM punctuation: comma, period, minus, single-quote
+        for vk_code, _expected_char in [
+            (VK_OEM_COMMA, ","),
+            (VK_OEM_PERIOD, "."),
+            (VK_OEM_MINUS, "-"),
+            (VK_OEM_7, "'"),
+        ]:
+            kbd = KBDLLHOOKSTRUCT(vkCode=vk_code, flags=0)
+            res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd))
+            assert res == 1
+
+        consumed = hooks.consume_osk_keys()
+        assert consumed == ["a", "1", " ", "\b", "\r", ",", ".", "-", "'"]
+        assert hooks.consume_osk_keys() == []  # Atomic consumption
+
+        # Crucial: Game controls set (_keys_down) must NOT have received any of these!
+        assert len(hooks.get_keys_pressed()) == 0
+
+    def test_escape_exits_osk_mode(self) -> None:
+        hooks = InputHooks()
+        hooks._active = True
+        hooks.set_osk_mode(True)
+        hooks._osk_queue.append("x")
+
+        kbd_esc = KBDLLHOOKSTRUCT(vkCode=VK_ESCAPE, flags=0)
+        res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd_esc))
+        assert res == 1
+        assert hooks.is_osk_mode() is False
+        assert hooks.consume_osk_keys() == []
+
+    def test_deactivate_resets_osk_mode(self) -> None:
+        hooks = InputHooks()
+        hooks._active = True
+        hooks.set_osk_mode(True)
+        hooks._osk_queue.append("temp")
+
+        hooks.deactivate()
+        assert hooks.is_osk_mode() is False
+        assert hooks.consume_osk_keys() == []
+
+    def test_f6_entry_clears_held_keys_and_mouse_inputs(self) -> None:
+        """Entering OSK mode via F6 clears held keyboard and mouse states so nothing sticks."""
+        hooks = InputHooks()
+        hooks._active = True
+        hooks._keys_down.add(ord("W"))
+        hooks._lbutton = True
+        hooks._rbutton = True
+        hooks._dx = 25
+        hooks._dy = -15
+        hooks._wheel_delta = 120
+
+        kbd_f6 = KBDLLHOOKSTRUCT(vkCode=VK_F6, flags=0)
+        prev_epoch = hooks.osk_epoch
+        res = hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd_f6))
+        assert res == 1
+        assert hooks.is_osk_mode() is True
+        assert hooks.osk_epoch == prev_epoch + 1
+        assert len(hooks.get_keys_pressed()) == 0
+        assert hooks.get_mouse_buttons() == (False, False, False, False, False)
+        assert hooks.consume_mouse_delta() == (0, 0)
+        assert hooks.consume_wheel_delta() == 0
+
+        # Releasing W during OSK mode stays swallowed and leaves _keys_down empty
+        kbd_w = KBDLLHOOKSTRUCT(vkCode=ord("W"), flags=0)
+        assert hooks._keyboard_ll_proc(0, WM_KEYUP, ctypes.addressof(kbd_w)) == 1
+        assert len(hooks.get_keys_pressed()) == 0
+

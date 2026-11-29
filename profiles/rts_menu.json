@@ -7,7 +7,8 @@
         "decay_rate": 0.78,
         "smoothing_alpha": 0.75,
         "invert_y": false,
-        "mouse_stick": "left"
+        "mouse_stick": "left",
+        "rts_camera_pan": false
     },
     "wasd_left_stick": {
         "up": 87,

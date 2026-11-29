@@ -12,6 +12,7 @@ import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import os
+import queue
 import signal
 import sys
 import threading
@@ -25,6 +26,22 @@ from typing import Any
 
 WH_KEYBOARD_LL: int = 13
 WH_MOUSE_LL: int = 14
+
+WM_INPUT: int = 0x00FF
+RID_INPUT: int = 0x10000003
+RID_HEADER: int = 0x10000005
+RIM_TYPEMOUSE: int = 0
+
+RIDEV_INPUTSINK: int = 0x00000100
+RIDEV_REMOVE: int = 0x00000001
+
+HID_USAGE_PAGE_GENERIC: int = 0x01
+HID_USAGE_GENERIC_MOUSE: int = 0x02
+
+MOUSE_MOVE_RELATIVE: int = 0x00
+MOUSE_MOVE_ABSOLUTE: int = 0x01
+MOUSE_VIRTUAL_DESKTOP: int = 0x02
+MOUSE_ATTRIBUTES_CHANGED: int = 0x04
 
 WM_KEYDOWN: int = 0x0100
 WM_KEYUP: int = 0x0101
@@ -48,8 +65,13 @@ WM_XBUTTONDBLCLK: int = 0x020D
 WM_MOUSEHWHEEL: int = 0x020E
 
 WM_QUIT: int = 0x0012
+VK_BACK: int = 0x08
 VK_TAB: int = 0x09
+VK_RETURN: int = 0x0D
+VK_ESCAPE: int = 0x1B
+VK_SPACE: int = 0x20
 VK_OEM_3: int = 0xC0
+VK_F6: int = 0x75
 VK_F7: int = 0x76
 VK_F8: int = 0x77
 VK_F9: int = 0x78
@@ -57,6 +79,30 @@ VK_F10: int = 0x79
 VK_F11: int = 0x7A
 VK_LWIN: int = 0x5B
 VK_RWIN: int = 0x5C
+VK_UP: int = 0x26
+VK_DOWN: int = 0x28
+VK_CONTROL: int = 0x11
+VK_LCONTROL: int = 0xA2
+VK_RCONTROL: int = 0xA3
+
+VK_OEM_COMMA: int = 0xBC
+VK_OEM_MINUS: int = 0xBD
+VK_OEM_PERIOD: int = 0xBE
+VK_OEM_7: int = 0xDE
+
+OSK_KEY_MAP: dict[int, str] = {
+    VK_SPACE: " ",
+    VK_BACK: "\b",
+    VK_RETURN: "\r",
+    VK_OEM_COMMA: ",",
+    VK_OEM_PERIOD: ".",
+    VK_OEM_MINUS: "-",
+    VK_OEM_7: "'",
+}
+for _c in range(ord("0"), ord("9") + 1):
+    OSK_KEY_MAP[_c] = chr(_c)
+for _c in range(ord("A"), ord("Z") + 1):
+    OSK_KEY_MAP[_c] = chr(_c).lower()
 
 DEFAULT_PASSTHROUGH_KEYS: frozenset[int] = frozenset({VK_LWIN, VK_RWIN, VK_F11})
 
@@ -71,6 +117,24 @@ TERMINAL_PROCESS_NAMES: frozenset[str] = frozenset(
         "python.exe",
         "code.exe",
         "devenv.exe",
+    }
+)
+
+BROWSER_PROCESS_NAMES: frozenset[str] = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "brave.exe",
+    }
+)
+
+DEFAULT_TARGET_PROCESSES: frozenset[str] = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "brave.exe",
+        "firefox.exe",
+        "xboxpcapp.exe",
     }
 )
 
@@ -130,6 +194,9 @@ else:
 # LRESULT CALLBACK LowLevelProc(int nCode, WPARAM wParam, LPARAM lParam)
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wt.WPARAM, wt.LPARAM)
 
+# LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
 # BOOL WINAPI HandlerRoutine(DWORD dwCtrlType)
 PHANDLER_ROUTINE = ctypes.WINFUNCTYPE(wt.BOOL, wt.DWORD)
 
@@ -160,17 +227,109 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
     ]
 
 
+class RAWINPUTDEVICE(ctypes.Structure):
+    """Win32 RAWINPUTDEVICE structure."""
+
+    _fields_ = [
+        ("usUsagePage", wt.USHORT),
+        ("usUsage", wt.USHORT),
+        ("dwFlags", wt.DWORD),
+        ("hwndTarget", wt.HWND),
+    ]
+
+
+class RAWINPUTHEADER(ctypes.Structure):
+    """Win32 RAWINPUTHEADER structure."""
+
+    _fields_ = [
+        ("dwType", wt.DWORD),
+        ("dwSize", wt.DWORD),
+        ("hDevice", wt.HANDLE),
+        ("wParam", wt.WPARAM),
+    ]
+
+
+class RAWMOUSE(ctypes.Structure):
+    """Win32 RAWMOUSE structure."""
+
+    class _DUMMYUNIONNAME(ctypes.Union):
+        class _DUMMYSTRUCTNAME(ctypes.Structure):
+            _fields_ = [
+                ("usButtonFlags", wt.USHORT),
+                ("usButtonData", wt.USHORT),
+            ]
+
+        _fields_ = [
+            ("ulButtons", wt.ULONG),
+            ("_struct", _DUMMYSTRUCTNAME),
+        ]
+        _anonymous_ = ("_struct",)
+
+    _fields_ = [
+        ("usFlags", wt.USHORT),
+        ("_union", _DUMMYUNIONNAME),
+        ("ulRawButtons", wt.ULONG),
+        ("lLastX", ctypes.c_long),
+        ("lLastY", ctypes.c_long),
+        ("ulExtraInformation", wt.ULONG),
+    ]
+    _anonymous_ = ("_union",)
+
+
+class RAWINPUT(ctypes.Structure):
+    """Win32 RAWINPUT structure."""
+
+    class _DUMMYUNIONNAME(ctypes.Union):
+        _fields_ = [
+            ("mouse", RAWMOUSE),
+        ]
+
+    _fields_ = [
+        ("header", RAWINPUTHEADER),
+        ("data", _DUMMYUNIONNAME),
+    ]
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    """Win32 WNDCLASSEXW structure."""
+
+    _fields_ = [
+        ("cbSize", wt.UINT),
+        ("style", wt.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wt.HINSTANCE),
+        ("hIcon", wt.HICON),
+        ("hCursor", ctypes.c_void_p),
+        ("hbrBackground", wt.HBRUSH),
+        ("lpszMenuName", wt.LPCWSTR),
+        ("lpszClassName", wt.LPCWSTR),
+        ("hIconSm", wt.HICON),
+    ]
+
+
 # Validate structural alignment and field offsets per Win32 ABI specifications
 if ctypes.sizeof(ctypes.c_void_p) == 8:
     assert ctypes.sizeof(KBDLLHOOKSTRUCT) == 24, "KBDLLHOOKSTRUCT size mismatch"
     assert ctypes.sizeof(MSLLHOOKSTRUCT) == 32, "MSLLHOOKSTRUCT size mismatch"
     assert KBDLLHOOKSTRUCT.dwExtraInfo.offset == 16, "KBDLLHOOKSTRUCT dwExtraInfo offset mismatch"
     assert MSLLHOOKSTRUCT.dwExtraInfo.offset == 24, "MSLLHOOKSTRUCT dwExtraInfo offset mismatch"
+    assert ctypes.sizeof(RAWINPUTHEADER) == 24, "RAWINPUTHEADER size mismatch"
+    assert ctypes.sizeof(RAWMOUSE) == 24, "RAWMOUSE size mismatch"
+    assert ctypes.sizeof(RAWINPUT) == 48, "RAWINPUT size mismatch"
+    assert RAWMOUSE.lLastX.offset == 12, "RAWMOUSE lLastX offset mismatch"
+    assert RAWMOUSE.lLastY.offset == 16, "RAWMOUSE lLastY offset mismatch"
 else:
     assert ctypes.sizeof(KBDLLHOOKSTRUCT) == 20, "KBDLLHOOKSTRUCT size mismatch"
     assert ctypes.sizeof(MSLLHOOKSTRUCT) == 24, "MSLLHOOKSTRUCT size mismatch"
     assert KBDLLHOOKSTRUCT.dwExtraInfo.offset == 16, "KBDLLHOOKSTRUCT dwExtraInfo offset mismatch"
     assert MSLLHOOKSTRUCT.dwExtraInfo.offset == 20, "MSLLHOOKSTRUCT dwExtraInfo offset mismatch"
+    assert ctypes.sizeof(RAWINPUTHEADER) == 16, "RAWINPUTHEADER size mismatch"
+    assert ctypes.sizeof(RAWMOUSE) == 24, "RAWMOUSE size mismatch"
+    assert ctypes.sizeof(RAWINPUT) == 40, "RAWINPUT size mismatch"
+    assert RAWMOUSE.lLastX.offset == 12, "RAWMOUSE lLastX offset mismatch"
+    assert RAWMOUSE.lLastY.offset == 16, "RAWMOUSE lLastY offset mismatch"
 
 
 # ── Win32 Function Prototypes ───────────────────────────────────────────
@@ -222,6 +381,56 @@ _user32.PostThreadMessageW.argtypes = [
 ]
 _user32.PostThreadMessageW.restype = wt.BOOL
 
+_user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+_user32.TranslateMessage.restype = wt.BOOL
+
+_user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+_user32.DispatchMessageW.restype = LRESULT
+
+_user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+_user32.DefWindowProcW.restype = LRESULT
+
+_user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+_user32.RegisterClassExW.restype = wt.ATOM
+
+_user32.CreateWindowExW.argtypes = [
+    wt.DWORD,
+    wt.LPCWSTR,
+    wt.LPCWSTR,
+    wt.DWORD,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wt.HWND,
+    wt.HMENU,
+    wt.HINSTANCE,
+    wt.LPVOID,
+]
+_user32.CreateWindowExW.restype = wt.HWND
+
+_user32.DestroyWindow.argtypes = [wt.HWND]
+_user32.DestroyWindow.restype = wt.BOOL
+
+_user32.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
+_user32.UnregisterClassW.restype = wt.BOOL
+
+_user32.RegisterRawInputDevices.argtypes = [
+    ctypes.POINTER(RAWINPUTDEVICE),
+    wt.UINT,
+    wt.UINT,
+]
+_user32.RegisterRawInputDevices.restype = wt.BOOL
+
+_user32.GetRawInputData.argtypes = [
+    ctypes.c_void_p,
+    wt.UINT,
+    ctypes.c_void_p,
+    ctypes.POINTER(wt.UINT),
+    wt.UINT,
+]
+_user32.GetRawInputData.restype = wt.UINT
+
 _user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 _user32.SetCursorPos.restype = wt.BOOL
 
@@ -259,10 +468,19 @@ if hasattr(_kernel32, "QueryFullProcessImageNameW"):
     _kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
 
 
+_PROC_NAME_CACHE: dict[int, tuple[float, str]] = {}
+_PROC_CACHE_TTL: float = 5.0
+
+
 def get_process_image_name(pid: int) -> str:
-    """Safely return lowercase image filename for a process ID on Windows."""
+    """Safely return lowercase image filename for a process ID on Windows with TTL caching."""
     if pid <= 0:
         return ""
+    now = time.monotonic()
+    cached = _PROC_NAME_CACHE.get(pid)
+    if cached is not None and now - cached[0] < _PROC_CACHE_TTL:
+        return cached[1]
+
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     try:
         h_proc = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -274,7 +492,9 @@ def get_process_image_name(pid: int) -> str:
             if hasattr(
                 _kernel32, "QueryFullProcessImageNameW"
             ) and _kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(size)):
-                return Path(buf.value).name.lower()
+                name = Path(buf.value).name.lower()
+                _PROC_NAME_CACHE[pid] = (now, name)
+                return name
             return ""
         finally:
             _kernel32.CloseHandle(h_proc)
@@ -308,8 +528,34 @@ _user32.ClipCursor.restype = wt.BOOL
 _user32.GetForegroundWindow.argtypes = []
 _user32.GetForegroundWindow.restype = wt.HWND
 
+_user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+_user32.GetWindowTextLengthW.restype = ctypes.c_int
+
+_user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+_user32.GetWindowTextW.restype = ctypes.c_int
+
 _user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 _user32.GetWindowThreadProcessId.restype = wt.DWORD
+
+
+def get_foreground_window_title() -> str:
+    """Safely query and return the title string of the foreground window."""
+    try:
+        if _user32 is None:
+            return ""
+        hwnd = _user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        length = _user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 1)
+        copied = _user32.GetWindowTextW(hwnd, buf, length + 1)
+        if copied > 0:
+            return buf.value
+        return ""
+    except Exception:
+        return ""
 
 
 def _get_screen_center(
@@ -361,6 +607,25 @@ def _get_screen_center(
 # ── DPI Awareness Initialization ─────────────────────────────────────────
 
 
+def _get_system_directory() -> Path:
+    """Resolve the true Windows System32 directory via kernel32 API (CWE-426)."""
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        _kernel32.GetSystemDirectoryW.argtypes = [wt.LPWSTR, wt.UINT]
+        _kernel32.GetSystemDirectoryW.restype = wt.UINT
+        n = _kernel32.GetSystemDirectoryW(buf, 260)
+        if n > 260:
+            buf = ctypes.create_unicode_buffer(n)
+            n = _kernel32.GetSystemDirectoryW(buf, n)
+        if 0 < n <= len(buf):
+            p = Path(buf.value)
+            if p.is_dir():
+                return p
+    except Exception:
+        pass
+    return Path(r"C:\Windows\System32")
+
+
 def _enable_per_monitor_dpi_awareness() -> None:
     """Enable Per-Monitor V2 DPI awareness for pixel-accurate cursor geometry."""
     ERROR_ACCESS_DENIED = 5
@@ -384,11 +649,12 @@ def _enable_per_monitor_dpi_awareness() -> None:
         pass
 
     # 2. Try SetProcessDpiAwareness via shcore (Windows 8.1+)
+    LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
     try:
         try:
-            shcore = ctypes.WinDLL("shcore.dll", winmode=0x00000800)
+            shcore = ctypes.WinDLL("shcore.dll", winmode=LOAD_LIBRARY_SEARCH_SYSTEM32)
         except (TypeError, OSError):
-            sys_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+            sys_dir = _get_system_directory()
             shcore = ctypes.WinDLL(str(sys_dir / "shcore.dll"))
         shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
         shcore.SetProcessDpiAwareness.restype = ctypes.c_long  # HRESULT
@@ -397,7 +663,7 @@ def _enable_per_monitor_dpi_awareness() -> None:
         # S_OK = 0, E_ACCESSDENIED = 0x80070005 (-2147024891)
         if hr in (0, -2147024891):
             return
-    except (AttributeError, OSError):
+    except (AttributeError, OSError, TypeError):
         pass
 
     # 3. Fallback to SetProcessDPIAware via user32 (Windows Vista+)
@@ -429,6 +695,8 @@ class InputHooks:
         toggle_key: int = VK_F8,
         passthrough_keys: tuple[int, ...] | set[int] | frozenset[int] | None = None,
         on_toggle: Callable[[bool], None] | None = None,
+        target_process_allowlist: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+        allow_any_window: bool = False,
     ) -> None:
         self._toggle_vk: int = toggle_key & 0xFF
         if passthrough_keys is not None:
@@ -437,6 +705,14 @@ class InputHooks:
             self._passthrough_keys = DEFAULT_PASSTHROUGH_KEYS
         self._on_toggle: Callable[[bool], None] | None = on_toggle
 
+        if target_process_allowlist is not None:
+            self._target_process_allowlist: frozenset[str] | None = frozenset(
+                s.lower() for s in target_process_allowlist
+            )
+        else:
+            self._target_process_allowlist = DEFAULT_TARGET_PROCESSES
+        self._allow_any_window: bool = allow_any_window
+
         # Unified reentrant state lock for atomic state transitions and consumer reads
         self._lock = threading.RLock()
         self._keys_lock = self._lock  # Backwards compatibility alias
@@ -444,16 +720,23 @@ class InputHooks:
 
         # Capture and toggle states
         self._active: bool = False
+        self._f6_held: bool = False
         self._f7_held: bool = False
         self._f8_held: bool = False
         self._f9_held: bool = False
         self._f10_held: bool = False
+        self._ctrl_up_held: bool = False
+        self._ctrl_down_held: bool = False
+        self._sensitivity_steps: int = 0
         self._clutch_held: bool = False
         self._clutch_active: bool = False
         self._monitor_rc: wt.RECT | None = None
         self._wake_requested: bool = False
         self._profile_cycle_requested: bool = False
         self._stick_swap_requested: bool = False
+        self._osk_mode: bool = False
+        self._osk_epoch: int = 0
+        self._osk_queue: list[str] = []
 
         # Keyboard: set of currently-pressed virtual-key codes
         self._keys_down: set[int] = set()
@@ -476,6 +759,16 @@ class InputHooks:
         # Hook handles (pointer-sized)
         self._kb_hook: int = 0
         self._mouse_hook: int = 0
+
+        # Raw Input window and pinned callback (UI-04)
+        self._raw_hwnd: int = 0
+        self._raw_class_atom: int = 0
+        self._raw_class_name: str = ""
+        self._raw_wnd_proc_ref: Any = WNDPROC(self._raw_input_wnd_proc)
+
+        # Asynchronous worker queue and thread for offloading heavy Win32 calls (UI-03)
+        self._work_queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        self._worker_thread: threading.Thread | None = None
 
         # Dedicated hook / message-pump thread
         self._thread: threading.Thread | None = None
@@ -562,17 +855,67 @@ class InputHooks:
             self._stick_swap_requested = False
             return req
 
+    def consume_sensitivity_step(self) -> int:
+        """Atomically check and consume pending live sensitivity steps (Ctrl+Up/Down)."""
+        with self._lock:
+            steps = self._sensitivity_steps
+            self._sensitivity_steps = 0
+            return steps
+
+    def is_osk_mode(self) -> bool:
+        """Whether on-screen keyboard (OSK) typing mode is active."""
+        with self._lock:
+            return self._osk_mode
+
+    @property
+    def osk_epoch(self) -> int:
+        """Monotonic counter incremented each time OSK typing mode is entered."""
+        with self._lock:
+            return self._osk_epoch
+
+    def _clear_held_inputs_locked(self, *, clear_keys: bool = True) -> None:
+        """Clear accumulated mouse/wheel deltas, mouse buttons, and optionally held keys under lock."""
+        if clear_keys:
+            self._keys_down.clear()
+        self._dx = 0
+        self._dy = 0
+        self._wheel_delta = 0
+        self._lbutton = False
+        self._rbutton = False
+        self._mbutton = False
+        self._xbutton1 = False
+        self._xbutton2 = False
+
+    def set_osk_mode(self, active: bool) -> None:
+        """Explicitly set or clear OSK mode."""
+        with self._lock:
+            was_osk = self._osk_mode
+            self._osk_mode = active
+            if active and not was_osk:
+                self._osk_epoch += 1
+                self._clear_held_inputs_locked(clear_keys=True)
+            elif not active:
+                self._osk_queue.clear()
+
+    def consume_osk_keys(self) -> list[str]:
+        """Atomically consume and return all queued OSK characters."""
+        with self._lock:
+            if not self._osk_queue:
+                return []
+            keys = list(self._osk_queue)
+            self._osk_queue.clear()
+            return keys
+
+    @staticmethod
+    def get_foreground_window_title() -> str:
+        """Query foreground window title."""
+        return get_foreground_window_title()
+
     def reset_held_inputs(self) -> None:
         """Thread-safe reset of accumulated mouse/wheel deltas and mouse button states."""
         with self._lock:
-            self._dx = 0
-            self._dy = 0
-            self._wheel_delta = 0
-            self._lbutton = False
-            self._rbutton = False
-            self._mbutton = False
-            self._xbutton1 = False
-            self._xbutton2 = False
+            self._clear_held_inputs_locked(clear_keys=False)
+            self._f6_held = False
 
     def get_keys_pressed(self) -> frozenset[int]:
         """Snapshot of currently held virtual-key codes."""
@@ -606,6 +949,14 @@ class InputHooks:
 
         _enable_per_monitor_dpi_awareness()
 
+        # Start asynchronous worker thread for offloaded Win32 calls (UI-03)
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop,
+            name="InputHooks-worker",
+            daemon=True,
+        )
+        self._worker_thread.start()
+
         self._ready.clear()
         self._init_error = None
         self._thread = threading.Thread(
@@ -627,6 +978,32 @@ class InputHooks:
         atexit.register(self.stop)
         self._install_failsafes()
 
+    def _worker_loop(self) -> None:
+        """Background worker thread executing offloaded Win32 calls (UI-03)."""
+        while self._running:
+            try:
+                task = self._work_queue.get(timeout=0.2)
+                if task is None:
+                    break
+                try:
+                    task()
+                except Exception:
+                    pass
+                finally:
+                    self._work_queue.task_done()
+            except queue.Empty:
+                continue
+            except Exception:
+                break
+
+    def _dispatch_win32_call(self, fn: Callable[[], None]) -> None:
+        """Offload Win32 call to background worker thread if alive, else execute synchronously (UI-03)."""
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._work_queue.put(fn)
+        else:
+            with contextlib.suppress(Exception):
+                fn()
+
     def _deactivate_locked(self) -> None:
         """Reset capture state and release cursor clipping under self._lock."""
         self._active = False
@@ -634,18 +1011,13 @@ class InputHooks:
         self._target_pid = 0
         self._center_pt = None
         self._last_pt = None
-        self._keys_down.clear()
-        self._lbutton = False
-        self._rbutton = False
-        self._mbutton = False
-        self._xbutton1 = False
-        self._xbutton2 = False
-        self._dx = 0
-        self._dy = 0
-        self._wheel_delta = 0
+        self._clear_held_inputs_locked(clear_keys=True)
         self._clutch_held = False
         self._clutch_active = False
         self._monitor_rc = None
+        self._osk_mode = False
+        self._osk_queue.clear()
+        self._f6_held = False
         with contextlib.suppress(Exception):
             _user32.ClipCursor(None)
 
@@ -658,6 +1030,145 @@ class InputHooks:
         if self._on_toggle is not None:
             with contextlib.suppress(Exception):
                 self._on_toggle(False)
+
+    def activate(self) -> None:
+        """Activate capture thread-safely, initialize cursor/monitors, and notify callback (UI-01)."""
+        with self._lock:
+            cur_hwnd = int(_user32.GetForegroundWindow() or 0)
+            target_pid = wt.DWORD(0)
+            if cur_hwnd != 0:
+                with contextlib.suppress(Exception):
+                    _user32.GetWindowThreadProcessId(
+                        wt.HWND(cur_hwnd), ctypes.byref(target_pid)
+                    )
+
+            # Anti-cheat protection: refuse capture outside allowed target processes (SEC-03)
+            if (
+                not self._allow_any_window
+                and self._target_process_allowlist is not None
+                and cur_hwnd != 0
+            ):
+                proc_name = (
+                    get_process_image_name(target_pid.value).lower()
+                    if target_pid.value != 0
+                    else ""
+                )
+                if not proc_name or proc_name not in self._target_process_allowlist:
+                    return
+
+            try:
+                self._active = True
+                self._target_hwnd = cur_hwnd
+                self._target_pid = target_pid.value
+                self._dx = self._dy = 0
+                self._lbutton = False
+                self._rbutton = False
+                self._mbutton = False
+                self._xbutton1 = False
+                self._xbutton2 = False
+                self._wheel_delta = 0
+                self._keys_down.clear()
+
+                # Determine screen and virtual monitor bounds
+                vx = _user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+                vy = _user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+                vw = _user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+                vh = _user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+                if vw <= 0 or vh <= 0:
+                    sm_cx = _user32.GetSystemMetrics(SM_CXSCREEN)
+                    sm_cy = _user32.GetSystemMetrics(SM_CYSCREEN)
+                    vx, vy = 0, 0
+                    vw = sm_cx if sm_cx > 0 else 1920
+                    vh = sm_cy if sm_cy > 0 else 1080
+
+                # Query cursor coordinate on monitor before moving
+                cur_pt = wt.POINT()
+                cur_xy = None
+                if (
+                    _user32.GetCursorPos(ctypes.byref(cur_pt))
+                    and vx <= cur_pt.x < vx + vw
+                    and vy <= cur_pt.y < vy + vh
+                ):
+                    cur_xy = (cur_pt.x, cur_pt.y)
+
+                cx, cy, rc_mon = _get_screen_center(cur_xy)
+                if rc_mon is None:
+                    rc_mon = wt.RECT(vx, vy, vx + vw, vy + vh)
+                self._monitor_rc = rc_mon
+
+                def _apply_cursor() -> None:
+                    _user32.SetCursorPos(cx, cy)
+                    if rc_mon is not None:
+                        with contextlib.suppress(Exception):
+                            _user32.ClipCursor(ctypes.byref(rc_mon))
+
+                self._dispatch_win32_call(_apply_cursor)
+
+                # Read and validate landed cursor coordinate within bounds
+                landed = wt.POINT()
+                actual_pt = (cx, cy)
+                if (
+                    _user32.GetCursorPos(ctypes.byref(landed))
+                    and vx <= landed.x < vx + vw
+                    and vy <= landed.y < vy + vh
+                ):
+                    actual_pt = (landed.x, landed.y)
+
+                self._center_pt = actual_pt
+                self._last_pt = actual_pt
+            except Exception:
+                self._deactivate_locked()
+                if self._on_toggle is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_toggle(False)
+                return
+
+        if self._on_toggle is not None:
+            with contextlib.suppress(Exception):
+                self._on_toggle(True)
+
+    def _is_browser_foreground(self) -> bool:
+        """Check if foreground window belongs to a supported browser (UI-02)."""
+        try:
+            cur_hwnd = int(_user32.GetForegroundWindow() or 0)
+            if cur_hwnd == 0:
+                return False
+            cur_pid = wt.DWORD(0)
+            _user32.GetWindowThreadProcessId(wt.HWND(cur_hwnd), ctypes.byref(cur_pid))
+            if cur_pid.value == 0:
+                return False
+            name = get_process_image_name(cur_pid.value)
+            return name in BROWSER_PROCESS_NAMES
+        except Exception:
+            return False
+
+    def _is_target_foreground(self) -> bool:
+        """Check if target HWND or target PID holds foreground focus (UI-08)."""
+        with self._lock:
+            target_hwnd = self._target_hwnd
+            target_pid = self._target_pid
+
+        if target_hwnd == 0 and target_pid == 0:
+            return True
+
+        try:
+            cur_hwnd = int(_user32.GetForegroundWindow() or 0)
+            if cur_hwnd == 0:
+                return False
+            if target_hwnd != 0 and cur_hwnd == target_hwnd:
+                return True
+            cur_pid = wt.DWORD(0)
+            _user32.GetWindowThreadProcessId(wt.HWND(cur_hwnd), ctypes.byref(cur_pid))
+            if target_pid != 0 and cur_pid.value != 0 and cur_pid.value == target_pid:
+                return True
+            if target_pid != 0 and cur_pid.value != 0:
+                target_name = get_process_image_name(target_pid)
+                cur_name = get_process_image_name(cur_pid.value)
+                if target_name and cur_name and target_name == cur_name:
+                    return True
+            return False
+        except Exception:
+            return False
 
     def check_foreground_window(self) -> bool:
         """Check if target window still has focus; auto-deactivate if lost."""
@@ -674,8 +1185,25 @@ class InputHooks:
             return False
 
         if cur_hwnd == 0:
-            self.deactivate()
-            return False
+            if target != 0:
+                self.deactivate()
+                return False
+            return True
+
+        # Anti-cheat protection: auto-deactivate if foreground window process is not allowed (SEC-03)
+        cur_pid = wt.DWORD(0)
+        with contextlib.suppress(Exception):
+            _user32.GetWindowThreadProcessId(wt.HWND(cur_hwnd), ctypes.byref(cur_pid))
+
+        if not self._allow_any_window and self._target_process_allowlist is not None:
+            cur_name = (
+                get_process_image_name(cur_pid.value).lower()
+                if cur_pid.value != 0
+                else ""
+            )
+            if not cur_name or cur_name not in self._target_process_allowlist:
+                self.deactivate()
+                return False
 
         if target == 0:
             # Capture activated without a valid foreground window; bind to current
@@ -692,10 +1220,7 @@ class InputHooks:
         if cur_hwnd == target:
             return True
 
-        # cur_hwnd != target: query cur_pid for cur_hwnd
-        cur_pid = wt.DWORD(0)
-        with contextlib.suppress(Exception):
-            _user32.GetWindowThreadProcessId(wt.HWND(cur_hwnd), ctypes.byref(cur_pid))
+        # cur_hwnd != target: cur_pid already queried above
 
         if target_pid == 0:
             t_pid = wt.DWORD(0)
@@ -757,6 +1282,12 @@ class InputHooks:
         with self._lock:
             self._deactivate_locked()
 
+        # Stop asynchronous worker thread (UI-03)
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._work_queue.put(None)
+            self._worker_thread.join(timeout=0.6)
+            self._worker_thread = None
+
         # Immediately detach hooks so OS ceases delivering events
         self._force_unhook()
 
@@ -795,7 +1326,123 @@ class InputHooks:
     ) -> None:
         self.stop()
 
-    # ── Pump Thread ──────────────────────────────────────────────────────
+    # ── Pump Thread & Raw Input ──────────────────────────────────────────
+
+    def _register_and_create_raw_window(self, hmod: wt.HMODULE) -> None:
+        """Create message-only window and register for Raw Input mouse sink (UI-04)."""
+        try:
+            class_name = f"InputHooksRawSink_{id(self)}_{_kernel32.GetCurrentThreadId()}"
+            wndclass = WNDCLASSEXW()
+            wndclass.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wndclass.lpfnWndProc = self._raw_wnd_proc_ref
+            wndclass.hInstance = hmod
+            wndclass.lpszClassName = class_name
+            atom = _user32.RegisterClassExW(ctypes.byref(wndclass))
+            if atom:
+                self._raw_class_atom = atom
+                self._raw_class_name = class_name
+                HWND_MESSAGE = wt.HWND(-3)
+                hwnd = _user32.CreateWindowExW(
+                    0,
+                    class_name,
+                    "RawInputSinkWindow",
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    None,
+                    hmod,
+                    None,
+                )
+                self._raw_hwnd = int(hwnd or 0)
+                if self._raw_hwnd:
+                    rid = RAWINPUTDEVICE()
+                    rid.usUsagePage = HID_USAGE_PAGE_GENERIC
+                    rid.usUsage = HID_USAGE_GENERIC_MOUSE
+                    rid.dwFlags = RIDEV_INPUTSINK
+                    rid.hwndTarget = wt.HWND(self._raw_hwnd)
+                    _user32.RegisterRawInputDevices(
+                        ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)
+                    )
+        except Exception:
+            pass
+
+    def _cleanup_raw_input_window(self) -> None:
+        """Unregister Raw Input and destroy the sink window on the pump thread (UI-04)."""
+        try:
+            if self._raw_hwnd:
+                rid = RAWINPUTDEVICE()
+                rid.usUsagePage = HID_USAGE_PAGE_GENERIC
+                rid.usUsage = HID_USAGE_GENERIC_MOUSE
+                rid.dwFlags = RIDEV_REMOVE
+                rid.hwndTarget = None
+                with contextlib.suppress(Exception):
+                    _user32.RegisterRawInputDevices(
+                        ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)
+                    )
+                with contextlib.suppress(Exception):
+                    _user32.DestroyWindow(wt.HWND(self._raw_hwnd))
+                self._raw_hwnd = 0
+
+            if self._raw_class_atom and self._raw_class_name:
+                with contextlib.suppress(Exception):
+                    hmod = _kernel32.GetModuleHandleW(None)
+                    _user32.UnregisterClassW(self._raw_class_name, hmod)
+                self._raw_class_atom = 0
+                self._raw_class_name = ""
+        except Exception:
+            pass
+
+    def _raw_input_wnd_proc(
+        self,
+        hwnd: int,
+        uMsg: int,
+        wParam: int,
+        lParam: int,
+    ) -> int:
+        """Window procedure for Raw Input message sink window (UI-04)."""
+        if uMsg == WM_INPUT:
+            self._handle_raw_input(lParam)
+        return int(
+            _user32.DefWindowProcW(
+                wt.HWND(hwnd),
+                wt.UINT(uMsg),
+                wt.WPARAM(wParam),
+                wt.LPARAM(lParam),
+            )
+        )
+
+    def _record_raw_mouse_delta(self, dx: int, dy: int) -> None:
+        """Thread-safely record relative hardware mouse delta (UI-04)."""
+        if dx != 0 or dy != 0:
+            with self._lock:
+                if self._active and not self._clutch_active:
+                    self._dx += dx
+                    self._dy += dy
+
+    def _handle_raw_input(self, lParam: int) -> None:
+        """Extract relative hardware mouse deltas from WM_INPUT (UI-04)."""
+        try:
+            raw = RAWINPUT()
+            size = wt.UINT(ctypes.sizeof(RAWINPUT))
+            ret = _user32.GetRawInputData(
+                ctypes.c_void_p(lParam),
+                RID_INPUT,
+                ctypes.byref(raw),
+                ctypes.byref(size),
+                ctypes.sizeof(RAWINPUTHEADER),
+            )
+            if ret != 0xFFFFFFFF and raw.header.dwType == RIM_TYPEMOUSE:
+                flags = raw.data.mouse.usFlags
+                if not (flags & MOUSE_MOVE_ABSOLUTE):
+                    self._record_raw_mouse_delta(
+                        int(raw.data.mouse.lLastX),
+                        int(raw.data.mouse.lLastY),
+                    )
+        except Exception:
+            pass
 
     def _pump_thread(self) -> None:
         """Install hooks, run the Win32 message loop, unhook on exit."""
@@ -829,6 +1476,9 @@ class InputHooks:
                 self._kb_hook = 0
                 raise OSError(f"SetWindowsHookExW(WH_MOUSE_LL) failed: {ctypes.WinError()}")
 
+            # Create hidden message-only window and register Raw Input (UI-04)
+            self._register_and_create_raw_window(hmod)
+
             self._ready.set()
 
             # Message pump loop
@@ -836,10 +1486,13 @@ class InputHooks:
                 ret = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if ret <= 0:
                     break
+                _user32.TranslateMessage(ctypes.byref(msg))
+                _user32.DispatchMessageW(ctypes.byref(msg))
         except Exception as exc:
             self._init_error = exc
             self._ready.set()
         finally:
+            self._cleanup_raw_input_window()
             self._force_unhook()
 
     def _force_unhook(self) -> None:
@@ -909,78 +1562,11 @@ class InputHooks:
                     if wParam in _KEY_DOWN_MSGS and not self._f8_held:
                         self._f8_held = True
                         with self._lock:
-                            new_active = not self._active
-
-                            if new_active:
-                                try:
-                                    self._active = True
-                                    self._target_hwnd = int(_user32.GetForegroundWindow() or 0)
-                                    target_pid = wt.DWORD(0)
-                                    if self._target_hwnd != 0:
-                                        with contextlib.suppress(Exception):
-                                            _user32.GetWindowThreadProcessId(
-                                                wt.HWND(self._target_hwnd), ctypes.byref(target_pid)
-                                            )
-                                    self._target_pid = target_pid.value
-                                    self._dx = self._dy = 0
-                                    self._lbutton = False
-                                    self._rbutton = False
-                                    self._mbutton = False
-                                    self._xbutton1 = False
-                                    self._xbutton2 = False
-                                    self._wheel_delta = 0
-                                    self._keys_down.clear()
-
-                                    # Determine screen and virtual monitor bounds
-                                    vx = _user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
-                                    vy = _user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
-                                    vw = _user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
-                                    vh = _user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
-                                    if vw <= 0 or vh <= 0:
-                                        sm_cx = _user32.GetSystemMetrics(SM_CXSCREEN)
-                                        sm_cy = _user32.GetSystemMetrics(SM_CYSCREEN)
-                                        vx, vy = 0, 0
-                                        vw = sm_cx if sm_cx > 0 else 1920
-                                        vh = sm_cy if sm_cy > 0 else 1080
-
-                                    # Query cursor coordinate on monitor before moving
-                                    cur_pt = wt.POINT()
-                                    cur_xy = None
-                                    if (
-                                        _user32.GetCursorPos(ctypes.byref(cur_pt))
-                                        and vx <= cur_pt.x < vx + vw
-                                        and vy <= cur_pt.y < vy + vh
-                                    ):
-                                        cur_xy = (cur_pt.x, cur_pt.y)
-
-                                    cx, cy, rc_mon = _get_screen_center(cur_xy)
-                                    self._monitor_rc = rc_mon
-                                    _user32.SetCursorPos(cx, cy)
-                                    if rc_mon is not None:
-                                        with contextlib.suppress(Exception):
-                                            _user32.ClipCursor(ctypes.byref(rc_mon))
-
-                                    # Read and validate landed cursor coordinate within bounds
-                                    landed = wt.POINT()
-                                    actual_pt = (cx, cy)
-                                    if (
-                                        _user32.GetCursorPos(ctypes.byref(landed))
-                                        and vx <= landed.x < vx + vw
-                                        and vy <= landed.y < vy + vh
-                                    ):
-                                        actual_pt = (landed.x, landed.y)
-
-                                    self._center_pt = actual_pt
-                                    self._last_pt = actual_pt
-                                except Exception:
-                                    self._deactivate_locked()
-                                    new_active = False
-                            else:
-                                self._deactivate_locked()
-
-                        if self._on_toggle is not None:
-                            with contextlib.suppress(Exception):
-                                self._on_toggle(new_active)
+                            was_active = self._active
+                        if was_active:
+                            self.deactivate()
+                        else:
+                            self.activate()
 
                     elif wParam in _KEY_UP_MSGS:
                         self._f8_held = False
@@ -1030,6 +1616,11 @@ class InputHooks:
                 # When active, swallow F7 so game UI never sees it
                 if self._active:
                     return 1
+
+                # UI-02: Swallow F7 when a browser is in the foreground so Caret Browsing modal never opens
+                if self._is_browser_foreground():
+                    return 1
+
                 return int(
                     _user32.CallNextHookEx(
                         self._kb_hook,
@@ -1061,6 +1652,44 @@ class InputHooks:
                     )
                 )
 
+            # ── Live sensitivity step hotkeys (Ctrl+Up / Ctrl+Down) (GAM-02) ──
+            if vk in (VK_CONTROL, VK_LCONTROL, VK_RCONTROL) and wParam in _KEY_UP_MSGS:
+                self._ctrl_up_held = False
+                self._ctrl_down_held = False
+
+            ctrl_pressed = bool(
+                self._keys_down.intersection({VK_CONTROL, VK_LCONTROL, VK_RCONTROL})
+                or (_user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+            )
+
+            if ctrl_pressed and vk in (VK_UP, VK_DOWN):
+                if not is_injected:
+                    if wParam in _KEY_DOWN_MSGS:
+                        if vk == VK_UP and not self._ctrl_up_held:
+                            self._ctrl_up_held = True
+                            with self._lock:
+                                self._sensitivity_steps += 1
+                        elif vk == VK_DOWN and not self._ctrl_down_held:
+                            self._ctrl_down_held = True
+                            with self._lock:
+                                self._sensitivity_steps -= 1
+                    elif wParam in _KEY_UP_MSGS:
+                        if vk == VK_UP:
+                            self._ctrl_up_held = False
+                        elif vk == VK_DOWN:
+                            self._ctrl_down_held = False
+
+                if self._active:
+                    return 1
+                return int(
+                    _user32.CallNextHookEx(
+                        self._kb_hook,
+                        nCode,
+                        wParam,
+                        lParam,
+                    )
+                )
+
             # ── Momentary UI Clutch Hotkey (~ / Backtick) ──
             if vk == VK_OEM_3:
                 if not is_injected and self._active:
@@ -1077,20 +1706,30 @@ class InputHooks:
                             self._dx = 0
                             self._dy = 0
                             self._wheel_delta = 0
-                        with contextlib.suppress(Exception):
-                            _user32.ClipCursor(None)
+                        self._dispatch_win32_call(lambda: _user32.ClipCursor(None))
                     elif wParam in _KEY_UP_MSGS:
                         self._clutch_held = False
-                        with self._lock:
-                            self._clutch_active = False
-                            if self._center_pt is not None:
-                                cx, cy = self._center_pt
-                                with contextlib.suppress(Exception):
-                                    _user32.SetCursorPos(cx, cy)
-                                self._last_pt = (cx, cy)
-                                if self._monitor_rc is not None:
+                        # UI-08: Check foreground window ownership before re-centering/re-clipping
+                        if self._is_target_foreground():
+                            with self._lock:
+                                self._clutch_active = False
+                                cx_cy = self._center_pt
+                                mon_rc = self._monitor_rc
+                                if cx_cy is not None:
+                                    self._last_pt = cx_cy
+                            if cx_cy is not None:
+                                cx, cy = cx_cy
+
+                                def _recenter_clutch() -> None:
                                     with contextlib.suppress(Exception):
-                                        _user32.ClipCursor(ctypes.byref(self._monitor_rc))
+                                        _user32.SetCursorPos(cx, cy)
+                                    if mon_rc is not None:
+                                        with contextlib.suppress(Exception):
+                                            _user32.ClipCursor(ctypes.byref(mon_rc))
+
+                                self._dispatch_win32_call(_recenter_clutch)
+                        else:
+                            self.deactivate()
 
                 # When active, swallow VK_OEM_3 so backtick is never typed into browser forms/games
                 if self._active:
@@ -1128,6 +1767,54 @@ class InputHooks:
                         lParam,
                     )
                 )
+
+            # ── OSK toggle hotkey (F6) ──
+            if vk == VK_F6:
+                with self._lock:
+                    is_active = self._active
+                    if not is_injected:
+                        if wParam in _KEY_DOWN_MSGS and not self._f6_held:
+                            self._f6_held = True
+                            if is_active:
+                                self._osk_mode = not self._osk_mode
+                                if self._osk_mode:
+                                    self._osk_epoch += 1
+                                    self._clear_held_inputs_locked(clear_keys=True)
+                                else:
+                                    self._osk_queue.clear()
+                        elif wParam in _KEY_UP_MSGS:
+                            self._f6_held = False
+
+                if is_active:
+                    return 1
+                return int(
+                    _user32.CallNextHookEx(
+                        self._kb_hook,
+                        nCode,
+                        wParam,
+                        lParam,
+                    )
+                )
+
+            # ── OSK mode active: handle Escape, typing keys, and swallow all others ──
+            with self._lock:
+                osk_active = self._active and self._osk_mode
+            if osk_active:
+                if vk == VK_ESCAPE:
+                    if wParam in _KEY_DOWN_MSGS:
+                        with self._lock:
+                            self._osk_mode = False
+                            self._osk_queue.clear()
+                    return 1
+
+                if vk in OSK_KEY_MAP:
+                    if not is_injected and wParam in _KEY_DOWN_MSGS:
+                        with self._lock:
+                            if self._osk_mode:
+                                self._osk_queue.append(OSK_KEY_MAP[vk])
+                    return 1
+
+                return 1
 
             # ── Additional configured passthrough keys ──
             if vk in self._passthrough_keys:
@@ -1207,13 +1894,8 @@ class InputHooks:
                         )
                     )
 
-                # ── Movement → accumulate dx/dy relative to screen center ──
+                # ── Movement → swallowed when active; motion deltas collected via Raw Input (UI-04) ──
                 if msg == WM_MOUSEMOVE:
-                    x, y = mouse.pt.x, mouse.pt.y
-                    if self._center_pt is not None:
-                        cx, cy = self._center_pt
-                        self._dx += x - cx
-                        self._dy += y - cy
                     return 1
 
                 # ── Standard buttons down (including double-clicks) ──
@@ -1256,8 +1938,12 @@ class InputHooks:
                         self._xbutton2 = False
                     return 1
 
+                # ── Horizontal wheel ignored to prevent trackpad gesture weapon swaps (UI-08) ──
+                if msg == WM_MOUSEHWHEEL:
+                    return 1
+
                 # ── Mouse wheel (signed 16-bit delta via bitwise extraction) ──
-                if msg in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL):
+                if msg == WM_MOUSEWHEEL:
                     raw: int = mouse.mouseData
                     hiword: int = (raw >> 16) & 0xFFFF
                     delta: int = hiword if hiword < 0x8000 else hiword - 0x10000

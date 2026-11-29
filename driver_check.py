@@ -492,6 +492,109 @@ def check_vgamepad_controller(ci_mode: bool = False) -> tuple[bool, str]:
                 del gamepad  # releases the virtual controller
 
 
+def get_driver_file_version(filepath: Path) -> tuple[int, int, int, int] | None:
+    """Read binary file version using Windows version.dll API (SEC-05)."""
+    if not filepath.is_file():
+        return None
+    try:
+        try:
+            version_dll = ctypes.WinDLL("version.dll", winmode=0x00000800)
+        except (TypeError, OSError):
+            sys_dir = _get_system_directory()
+            version_dll = ctypes.WinDLL(str(sys_dir / "version.dll"))
+
+        path_str = str(filepath)
+        dummy = wt.DWORD(0)
+        version_dll.GetFileVersionInfoSizeW.argtypes = [wt.LPCWSTR, ctypes.POINTER(wt.DWORD)]
+        version_dll.GetFileVersionInfoSizeW.restype = wt.DWORD
+        size = version_dll.GetFileVersionInfoSizeW(path_str, ctypes.byref(dummy))
+        if size == 0:
+            return None
+        res = ctypes.create_string_buffer(size)
+        version_dll.GetFileVersionInfoW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID]
+        version_dll.GetFileVersionInfoW.restype = wt.BOOL
+        if not version_dll.GetFileVersionInfoW(path_str, 0, size, res):
+            return None
+
+        lplpBuffer = ctypes.c_void_p()
+        puLen = wt.UINT()
+        version_dll.VerQueryValueW.argtypes = [
+            wt.LPCVOID,
+            wt.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wt.UINT),
+        ]
+        version_dll.VerQueryValueW.restype = wt.BOOL
+        if not version_dll.VerQueryValueW(res, "\\", ctypes.byref(lplpBuffer), ctypes.byref(puLen)):
+            return None
+
+        class VS_FIXEDFILEINFO(ctypes.Structure):
+            _fields_ = [
+                ("dwSignature", wt.DWORD),
+                ("dwStrucVersion", wt.DWORD),
+                ("dwFileVersionMS", wt.DWORD),
+                ("dwFileVersionLS", wt.DWORD),
+                ("dwProductVersionMS", wt.DWORD),
+                ("dwProductVersionLS", wt.DWORD),
+                ("dwFileFlagsMask", wt.DWORD),
+                ("dwFileFlags", wt.DWORD),
+                ("dwFileOS", wt.DWORD),
+                ("dwFileType", wt.DWORD),
+                ("dwFileSubtype", wt.DWORD),
+                ("dwFileDateMS", wt.DWORD),
+                ("dwFileDateLS", wt.DWORD),
+            ]
+
+        fixed_info = ctypes.cast(lplpBuffer, ctypes.POINTER(VS_FIXEDFILEINFO)).contents
+        major = (fixed_info.dwFileVersionMS >> 16) & 0xFFFF
+        minor = fixed_info.dwFileVersionMS & 0xFFFF
+        build = (fixed_info.dwFileVersionLS >> 16) & 0xFFFF
+        revision = fixed_info.dwFileVersionLS & 0xFFFF
+        return (major, minor, build, revision)
+    except Exception:
+        return None
+
+
+def check_vigembus_driver_version(ci_mode: bool = False) -> tuple[bool, str]:
+    """Verify ViGEmBus driver version (>= 1.22.0) and Windows 11 HVCI readiness (SEC-05)."""
+    if ci_mode:
+        real_ok, real_detail = _check_vigembus_driver_version_internal()
+        if real_ok:
+            return True, real_detail
+        return True, "ViGEmBus driver version check skipped (headless CI / test environment detected)."
+    return _check_vigembus_driver_version_internal()
+
+
+def _check_vigembus_driver_version_internal() -> tuple[bool, str]:
+    sys_dir = _get_system_directory()
+    driver_path = sys_dir / "drivers" / "ViGEmBus.sys"
+
+    if not driver_path.is_file():
+        alt_path = Path(r"C:\Windows\System32\drivers\ViGEmBus.sys")
+        if alt_path.is_file():
+            driver_path = alt_path
+        else:
+            return False, "ViGEmBus.sys driver binary not found in System32\\drivers."
+
+    version_tuple = get_driver_file_version(driver_path)
+    if version_tuple is None:
+        return False, f"Could not read version information from {driver_path}."
+
+    major, minor, build, revision = version_tuple
+    ver_str = f"{major}.{minor}.{build}.{revision}"
+
+    # HVCI / Memory Integrity requires ViGEmBus >= 1.22.0
+    if (major, minor, build) < (1, 22, 0):
+        return (
+            False,
+            f"ViGEmBus driver version {ver_str} is outdated (< 1.22.0).\n"
+            f"  On Windows 11 with Memory Integrity / HVCI enabled, outdated drivers fail to load.\n"
+            f"  → Upgrade ViGEmBus to >= 1.22.0 (e.g., https://github.com/nefarius/ViGEmBus/releases)",
+        )
+
+    return True, f"ViGEmBus driver binary verified: v{ver_str} (HVCI / Memory Integrity ready)."
+
+
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 
@@ -604,6 +707,7 @@ def main(argv: list[str] | None = None) -> int:
         ("Architecture", check_architecture()),
         ("Windows OS", check_windows_os()),
         ("ViGEmBus service", check_vigembus_service(ci_mode=ci_mode)),
+        ("ViGEmBus driver version", check_vigembus_driver_version(ci_mode=ci_mode)),
         ("vgamepad controller", check_vgamepad_controller(ci_mode=ci_mode)),
     ]
 
@@ -613,11 +717,16 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 60)
 
     for label, (ok, detail) in checks:
-        icon = "✔" if ok else "✘"
+        is_non_blocking_ver_warn = (
+            not ok
+            and label == "ViGEmBus driver version"
+            and "outdated (< 1.22.0)" in detail
+        )
+        icon = "!" if is_non_blocking_ver_warn else ("✔" if ok else "✘")
         print(f"\n [{icon}] {label}")
         for line in detail.splitlines():
             print(f"     {line}")
-        if not ok:
+        if not ok and not is_non_blocking_ver_warn:
             all_ok = False
 
     print("\n" + "=" * 60)

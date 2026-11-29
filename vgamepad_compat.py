@@ -15,31 +15,43 @@ import sys
 from typing import Any
 
 
-def setup_vgamepad_safe_import() -> None:
-    """Safely configure vgamepad before module-level VBUS initialization."""
+def is_headless_ci() -> bool:
+    """Detect if running in a headless CI / automated test environment (SEC-02)."""
+    return (
+        os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
+        or os.environ.get("GITHUB_ACTIONS", "").strip().lower() in ("1", "true")
+        or os.environ.get("VGAMEPAD_SKIP_VIGEMBUS_INSTALL", "").strip().lower() in ("1", "true")
+    )
+
+
+def setup_vgamepad_safe_import(force: bool = False) -> bool:
+    """Safely configure vgamepad before module-level VBUS initialization in CI (SEC-02)."""
     if platform.system() != "Windows":
-        return
+        return False
+
+    if not (force or is_headless_ci()):
+        return False
 
     if "vgamepad.win.vigem_client" in sys.modules:
-        return
+        return True
 
     try:
         vg_spec = importlib.util.find_spec("vgamepad")
         if vg_spec is None or not vg_spec.origin:
-            return
+            return False
 
         vg_dir = os.path.dirname(vg_spec.origin)
         api_path = os.path.join(vg_dir, "api.py")
         client_path = os.path.join(vg_dir, "win", "vigem_client.py")
 
         if not os.path.exists(api_path) or not os.path.exists(client_path):
-            return
+            return False
 
         # 1. Pre-load vgamepad.api without triggering vgamepad/__init__.py
         if "vgamepad.api" not in sys.modules:
             api_spec = importlib.util.spec_from_file_location("vgamepad.api", api_path)
             if api_spec is None or api_spec.loader is None:
-                return
+                return False
             api_mod: Any = importlib.util.module_from_spec(api_spec)
             sys.modules["vgamepad.api"] = api_mod
             api_spec.loader.exec_module(api_mod)
@@ -51,7 +63,7 @@ def setup_vgamepad_safe_import() -> None:
             "vgamepad.win.vigem_client", client_path
         )
         if client_spec is None or client_spec.loader is None:
-            return
+            return False
         client_mod: Any = importlib.util.module_from_spec(client_spec)
         sys.modules["vgamepad.win.vigem_client"] = client_mod
         client_spec.loader.exec_module(client_mod)
@@ -70,8 +82,9 @@ def setup_vgamepad_safe_import() -> None:
                 return api_mod.VIGEM_ERRORS.VIGEM_ERROR_NONE
 
             client_mod.vigem_connect = safe_connect
+        return True
     except Exception:
-        pass
+        return False
 
 
 # Run setup immediately upon import of this compat module

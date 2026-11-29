@@ -1,0 +1,43 @@
+{
+    "name": "Cloud Nav",
+    "stick_config": {
+        "sensitivity": 0.050,
+        "curve_exponent": 1.0,
+        "deadzone_comp": 0.10,
+        "decay_rate": 0.60,
+        "smoothing_alpha": 0.65,
+        "invert_y": false,
+        "mouse_stick": "left",
+        "rts_camera_pan": false
+    },
+    "wasd_left_stick": {
+        "up": 87,
+        "down": 83,
+        "left": 65,
+        "right": 68
+    },
+    "buttons": {
+        "MOUSE_LEFT": "XUSB_GAMEPAD_A",
+        "MOUSE_RIGHT": "XUSB_GAMEPAD_B",
+        "VK_RETURN": "XUSB_GAMEPAD_A",
+        "VK_SPACE": "XUSB_GAMEPAD_A",
+        "VK_ESCAPE": "XUSB_GAMEPAD_B",
+        "VK_BACK": "XUSB_GAMEPAD_B",
+        "VK_UP": "XUSB_GAMEPAD_DPAD_UP",
+        "VK_DOWN": "XUSB_GAMEPAD_DPAD_DOWN",
+        "VK_LEFT": "XUSB_GAMEPAD_DPAD_LEFT",
+        "VK_RIGHT": "XUSB_GAMEPAD_DPAD_RIGHT",
+        "VK_1": "XUSB_GAMEPAD_DPAD_UP",
+        "VK_2": "XUSB_GAMEPAD_DPAD_RIGHT",
+        "VK_3": "XUSB_GAMEPAD_DPAD_DOWN",
+        "VK_4": "XUSB_GAMEPAD_DPAD_LEFT",
+        "WHEEL_UP": "XUSB_GAMEPAD_DPAD_UP",
+        "WHEEL_DOWN": "XUSB_GAMEPAD_DPAD_DOWN",
+        "VK_Q": "XUSB_GAMEPAD_LEFT_SHOULDER",
+        "VK_E": "XUSB_GAMEPAD_RIGHT_SHOULDER",
+        "VK_X": "XUSB_GAMEPAD_X",
+        "VK_LSHIFT": "XUSB_GAMEPAD_Y",
+        "VK_TAB": "XUSB_GAMEPAD_BACK",
+        "VK_HOME": "XUSB_GAMEPAD_GUIDE"
+    }
+}
