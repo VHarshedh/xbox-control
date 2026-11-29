@@ -291,3 +291,28 @@ class TestOskMainLoopIntegration:
             assert True in osk_flags
             assert osk_flags[-1] is False
             assert hooks_inst.reset_held_inputs.call_count >= 2
+
+    def test_default_first_action_hold_exceeds_30hz_webrtc_period(self) -> None:
+        """Default OskNavigator hold duration stays >= 40 ms even on the first IDLE->HOLD step."""
+        nav = OskNavigator()
+        events: list[tuple[str, float, Any]] = []
+        t = 0.0
+        mock_gamepad = MagicMock()
+        mock_gamepad.press_button.side_effect = lambda *, button: events.append(("press", t, button))
+        mock_gamepad.release_button.side_effect = lambda *, button: events.append(
+            ("release", t, button)
+        )
+
+        # Enqueue 'g' (requires initial DPAD_DOWN from (1, 0) -> (2, 0)) at 125 Hz (8 ms ticks)
+        nav.enqueue_key("g")
+        for _ in range(150):
+            nav.step(mock_gamepad, 0.008)
+            t += 0.008
+            if not nav.is_busy():
+                break
+
+        assert events[0][0] == "press"
+        assert events[1][0] == "release"
+        first_duration = events[1][1] - events[0][1]
+        # Must exceed 33.33 ms (30 Hz WebRTC frame interval)
+        assert first_duration >= 0.040

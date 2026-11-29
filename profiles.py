@@ -599,6 +599,8 @@ class Profile:
         xbutton1: bool = False,
         xbutton2: bool = False,
         wheel_delta: int = 0,
+        dt: float | None = None,
+        report_hz: int = 125,
     ) -> None:
         """Map held keys, mouse buttons, and scroll wheel to virtual gamepad controls."""
         active_buttons: set[vg.XUSB_BUTTON] = self._active_buttons
@@ -607,18 +609,24 @@ class Profile:
         rt_active = False
         keys = keys_pressed if keys_pressed is not None else frozenset()
 
+        eff_hz = float(report_hz) if (dt is None or dt <= 0.0) else (1.0 / dt)
+        tick_scale = max(1, round(eff_hz / 125.0))
+        min_hold_ticks = MIN_BUTTON_HOLD_TICKS * tick_scale
+        wheel_hold_ticks = _WHEEL_HOLD_TICKS * tick_scale
+        wheel_gap_ticks = _WHEEL_GAP_TICKS * tick_scale
+
         # Update wheel queue and ticks
         if wheel_delta > 0:
             notches = max(1, abs(wheel_delta) // 120)
             if self._wheel_up_ticks == 0 and self._wheel_up_gap == 0:
-                self._wheel_up_ticks = _WHEEL_HOLD_TICKS
+                self._wheel_up_ticks = wheel_hold_ticks
                 self._wheel_up_queue = min(5, self._wheel_up_queue + (notches - 1))
             else:
                 self._wheel_up_queue = min(5, self._wheel_up_queue + notches)
         elif wheel_delta < 0:
             notches = max(1, abs(wheel_delta) // 120)
             if self._wheel_down_ticks == 0 and self._wheel_down_gap == 0:
-                self._wheel_down_ticks = _WHEEL_HOLD_TICKS
+                self._wheel_down_ticks = wheel_hold_ticks
                 self._wheel_down_queue = min(5, self._wheel_down_queue + (notches - 1))
             else:
                 self._wheel_down_queue = min(5, self._wheel_down_queue + notches)
@@ -628,24 +636,24 @@ class Profile:
             wheel_up_active = True
             self._wheel_up_ticks -= 1
             if self._wheel_up_ticks == 0 and self._wheel_up_queue > 0:
-                self._wheel_up_gap = _WHEEL_GAP_TICKS
+                self._wheel_up_gap = wheel_gap_ticks
         elif self._wheel_up_gap > 0:
             self._wheel_up_gap -= 1
             if self._wheel_up_gap == 0 and self._wheel_up_queue > 0:
                 self._wheel_up_queue -= 1
-                self._wheel_up_ticks = _WHEEL_HOLD_TICKS
+                self._wheel_up_ticks = wheel_hold_ticks
 
         wheel_down_active = False
         if self._wheel_down_ticks > 0:
             wheel_down_active = True
             self._wheel_down_ticks -= 1
             if self._wheel_down_ticks == 0 and self._wheel_down_queue > 0:
-                self._wheel_down_gap = _WHEEL_GAP_TICKS
+                self._wheel_down_gap = wheel_gap_ticks
         elif self._wheel_down_gap > 0:
             self._wheel_down_gap -= 1
             if self._wheel_down_gap == 0 and self._wheel_down_queue > 0:
                 self._wheel_down_queue -= 1
-                self._wheel_down_ticks = _WHEEL_HOLD_TICKS
+                self._wheel_down_ticks = wheel_hold_ticks
 
         # ── Physical inputs ──
         physical_targets: set[str | vg.XUSB_BUTTON] = self._physical_targets
@@ -669,7 +677,7 @@ class Profile:
         # Initialize hold counter only on rising edge (transition from not pressed to pressed)
         for tgt in physical_targets:
             if tgt not in self._prev_physical_targets:
-                self._hold_counters[tgt] = MIN_BUTTON_HOLD_TICKS
+                self._hold_counters[tgt] = min_hold_ticks
 
         active_physical_or_held: set[str | vg.XUSB_BUTTON] = self._active_physical_or_held
         active_physical_or_held.clear()

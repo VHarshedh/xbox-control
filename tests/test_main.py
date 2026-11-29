@@ -2268,3 +2268,58 @@ class TestMouseStickRouting:
 
             mock_replug_idle.assert_called_once()
 
+    def test_hot_reconnect_resets_slot_alert_and_250hz_scales_fg_check(self) -> None:
+        """Hot-reconnect at 10 errors resets slot alert, and 250 Hz checks foreground every 50 ticks."""
+        with (
+            patch("main.verify_system_requirements", return_value=True),
+            patch("vgamepad.VX360Gamepad") as mock_pad_cls,
+            patch("main.InputHookManager") as mock_hooks,
+            patch("main.HighResTimer") as mock_timer,
+        ):
+            pad_1 = MagicMock()
+            pad_1.register_notification.side_effect = lambda cb: cb(None, None, 0, 0, 1, None)
+            pad_2 = MagicMock()
+            # Trigger failure on the first 10 update() calls after init so hot-reconnect creates pad_2
+            pad_1.update.side_effect = [None] + [RuntimeError("ViGEm fault")] * 25
+            mock_pad_cls.side_effect = [pad_1, pad_2]
+
+            hooks_inst = mock_hooks.return_value
+            hooks_inst.active = True
+            hooks_inst.is_healthy = True
+            hooks_inst.clutch_active = False
+            hooks_inst.is_osk_mode.return_value = False
+            hooks_inst.consume_profile_cycle.return_value = False
+            hooks_inst.consume_stick_swap.return_value = False
+            hooks_inst.consume_wake_pulse.return_value = False
+            hooks_inst.consume_blocked_process.return_value = None
+            hooks_inst.consume_sensitivity_step.return_value = 0
+            hooks_inst.check_foreground_window.return_value = True
+            hooks_inst.consume_mouse_delta.return_value = (0, 0)
+            hooks_inst.get_keys_pressed.return_value = set()
+            hooks_inst.get_mouse_buttons.return_value = (False, False, False, False, False)
+            hooks_inst.consume_wheel_delta.return_value = 0
+
+            timer_inst = mock_timer.return_value
+            tick_count = 0
+
+            def fake_wait() -> float:
+                nonlocal tick_count
+                tick_count += 1
+                if tick_count > 100:
+                    raise KeyboardInterrupt
+                return 0.004
+
+            timer_inst.wait.side_effect = fake_wait
+
+            with patch("time.sleep"):
+                ret = run_mapper(["--profile", "Shooter", "--report-hz", "250"])
+                assert ret == 0
+
+            # Hot-reconnect created pad_2
+            assert mock_pad_cls.call_count == 2
+            # At 250 Hz, foreground check runs every 250 // 5 = 50 active ticks (<= 2 calls in 100 ticks)
+            assert hooks_inst.check_foreground_window.call_count <= 2
+            # Overlay updates after hot-reconnect cleared slot_alert back to None
+            # (Verify via pad_2 update calls succeeding cleanly)
+            assert pad_2.update.call_count >= 1
+

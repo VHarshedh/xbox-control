@@ -29,8 +29,8 @@ OSK_GRID: tuple[str, ...] = (
 )
 
 INITIAL_CURSOR: tuple[int, int] = (1, 0)  # Starts at 'q' (row=1, col=0)
-DEFAULT_HOLD_DURATION: float = 0.040      # 40 ms hold duration
-DEFAULT_GAP_DURATION: float = 0.040       # 40 ms inter-key release gap
+DEFAULT_HOLD_DURATION: float = 0.050      # 50 ms hold duration (>= 48 ms at 125/250 Hz for 30 Hz WebRTC)
+DEFAULT_GAP_DURATION: float = 0.050       # 50 ms inter-key release gap
 
 # Build character to (row, col) coordinates lookup table
 _CHAR_MAP: dict[str, tuple[int, int]] = {}

@@ -1201,7 +1201,7 @@ def run_mapper(argv: list[str] | None = None) -> int:
                                 context_label=current_context_label,
                             )
                         clutch_ticks += 1
-                        if clutch_ticks % 25 == 0:
+                        if clutch_ticks % max(1, report_hz // 5) == 0:
                             hooks.refresh_foreground_cache()
                         continue
                     if clutch_engaged:
@@ -1218,7 +1218,7 @@ def run_mapper(argv: list[str] | None = None) -> int:
                         )
 
                     active_ticks += 1
-                    if active_ticks % 25 == 0 and not hooks.check_foreground_window():
+                    if active_ticks % max(1, report_hz // 5) == 0 and not hooks.check_foreground_window():
                         continue
 
                     # ── Auto-Profile window title check (every ~2 seconds) ──
@@ -1356,6 +1356,7 @@ def run_mapper(argv: list[str] | None = None) -> int:
                         xbutton1=x1,
                         xbutton2=x2,
                         wheel_delta=wheel_delta,
+                        report_hz=report_hz,
                     )
 
                     # Chromium GamepadProvider button user-gesture wakeup (L3 pulse on F8)
@@ -1473,6 +1474,8 @@ def run_mapper(argv: list[str] | None = None) -> int:
                             new_pad = vg.VX360Gamepad()
                             new_pad.reset()
                             new_pad.update()
+                            lifecycle.led_number = 0
+                            lifecycle.slot_warned = False
                             if hasattr(new_pad, "register_notification"):
                                 with contextlib.suppress(Exception):
                                     new_pad.register_notification(_on_vigem_notification)

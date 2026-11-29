@@ -1502,3 +1502,53 @@ class TestMouseStickConfig:
                     f"Profile {profile_name} VK {hex(vk_code)} mapped to {prof._key_targets[vk_code]}, "
                     f"expected {expected_buttons}"
                 )
+
+    def test_apply_buttons_scales_hold_and_wheel_durations_at_250hz(self, tmp_path: Path) -> None:
+        """Passing report_hz=250 (or dt=0.004) scales tick counters to preserve 125 Hz durations."""
+        p_file = tmp_path / "scale_profile.json"
+        data = {
+            "name": "Scale Test",
+            "stick_config": {
+                "sensitivity": 1.0,
+                "curve_exponent": 1.0,
+                "deadzone_comp": 0.1,
+                "decay_rate": 0.8,
+                "smoothing_alpha": 0.5,
+            },
+            "wasd_left_stick": {"up": 87, "down": 83, "left": 65, "right": 68},
+            "buttons": {
+                "MOUSE_LEFT": "XUSB_GAMEPAD_A",
+                "WHEEL_UP": "XUSB_GAMEPAD_Y",
+            },
+        }
+        p_file.write_text(json.dumps(data), encoding="utf-8")
+        prof = ProfileManager.load_profile(p_file)
+        mock_gamepad = MagicMock()
+
+        # 1-tick tap + 2 wheel notches at 250 Hz -> scaled 2x (hold=20 ticks, wheel=16 ticks, gap=12 ticks)
+        prof.apply_buttons(
+            gamepad=mock_gamepad,
+            keys_pressed=None,
+            lbutton=True,
+            rbutton=False,
+            mbutton=False,
+            wheel_delta=240,
+            report_hz=250,
+        )
+        assert prof._hold_counters[vg.XUSB_BUTTON.XUSB_GAMEPAD_A] == 19
+        assert prof._wheel_up_ticks == 15
+        assert prof._wheel_up_queue == 1
+
+        # Also verify explicit dt=0.004 scaling works identically without report_hz
+        prof.reset_controls(mock_gamepad)
+        prof.apply_buttons(
+            gamepad=mock_gamepad,
+            keys_pressed=None,
+            lbutton=True,
+            rbutton=False,
+            mbutton=False,
+            wheel_delta=240,
+            dt=0.004,
+        )
+        assert prof._hold_counters[vg.XUSB_BUTTON.XUSB_GAMEPAD_A] == 19
+        assert prof._wheel_up_ticks == 15
