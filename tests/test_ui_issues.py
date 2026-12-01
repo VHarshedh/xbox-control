@@ -289,7 +289,7 @@ class TestUI04RawInputNoDpiDrift:
         hooks = InputHooks()
         hooks._active = True
         hooks._raw_input_registered = True
-        hooks._raw_input_active_deltas = True
+        hooks._last_raw_input_time = time.monotonic()
         hooks._center_pt = (960, 540)
 
         ms = MSLLHOOKSTRUCT()

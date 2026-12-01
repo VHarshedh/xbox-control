@@ -473,6 +473,7 @@ if hasattr(_kernel32, "QueryFullProcessImageNameW"):
 
 _PROC_NAME_CACHE: dict[int, tuple[float, str]] = {}
 _PROC_CACHE_TTL: float = 5.0
+_PROC_CACHE_MAX_SIZE: int = 256
 
 
 def get_process_image_name(pid: int) -> str:
@@ -496,6 +497,20 @@ def get_process_image_name(pid: int) -> str:
                 _kernel32, "QueryFullProcessImageNameW"
             ) and _kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(size)):
                 name = Path(buf.value).name.lower()
+                if len(_PROC_NAME_CACHE) >= _PROC_CACHE_MAX_SIZE:
+                    expired = [
+                        k
+                        for k, (ts, _) in _PROC_NAME_CACHE.items()
+                        if now - ts >= _PROC_CACHE_TTL
+                    ]
+                    for k in expired:
+                        del _PROC_NAME_CACHE[k]
+                    while len(_PROC_NAME_CACHE) >= _PROC_CACHE_MAX_SIZE:
+                        oldest_pid = min(
+                            _PROC_NAME_CACHE,
+                            key=lambda k: _PROC_NAME_CACHE[k][0],
+                        )
+                        del _PROC_NAME_CACHE[oldest_pid]
                 _PROC_NAME_CACHE[pid] = (now, name)
                 return name
             return ""
@@ -770,7 +785,7 @@ class InputHooks:
         self._raw_class_atom: int = 0
         self._raw_class_name: str = ""
         self._raw_input_registered: bool = False
-        self._raw_input_active_deltas: bool = False
+        self._last_raw_input_time: float = 0.0
         self._raw_wnd_proc_ref: Any = WNDPROC(self._raw_input_wnd_proc)
 
         # Cached foreground flags & queued hook actions for O(1) LL callbacks
@@ -1058,7 +1073,7 @@ class InputHooks:
         self._osk_mode = False
         self._osk_queue.clear()
         self._f6_held = False
-        self._raw_input_active_deltas = False
+        self._last_raw_input_time = 0.0
         self._null_hwnd_streak = 0
 
     def _deactivate_locked(self) -> None:
@@ -1113,7 +1128,7 @@ class InputHooks:
                 self._target_pid = target_pid.value
                 self._dx = self._dy = 0
                 self._last_abs_pt = None
-                self._raw_input_active_deltas = False
+                self._last_raw_input_time = 0.0
                 self._null_hwnd_streak = 0
                 self._last_hook_event_time = time.monotonic()
                 self._fg_is_allowed = True
@@ -1162,13 +1177,11 @@ class InputHooks:
                     rc_mon = wt.RECT(vx, vy, vx + vw, vy + vh)
                 self._monitor_rc = rc_mon
 
-                def _apply_cursor() -> None:
-                    _user32.SetCursorPos(cx, cy)
-                    if rc_mon is not None:
-                        with contextlib.suppress(Exception):
-                            _user32.ClipCursor(ctypes.byref(rc_mon))
-
-                self._dispatch_win32_call(_apply_cursor)
+                # Center and clip synchronously (activate already executes off the hook thread)
+                _user32.SetCursorPos(cx, cy)
+                if rc_mon is not None:
+                    with contextlib.suppress(Exception):
+                        _user32.ClipCursor(ctypes.byref(rc_mon))
 
                 # Read and validate landed cursor coordinate within bounds
                 landed = wt.POINT()
@@ -1627,7 +1640,7 @@ class InputHooks:
                 if self._active and not self._clutch_active:
                     self._dx += dx
                     self._dy += dy
-                    self._raw_input_active_deltas = True
+                    self._last_raw_input_time = time.monotonic()
 
     def _record_absolute_mouse_pos(self, px: int, py: int) -> None:
         """Convert absolute pointer coordinates into relative deltas without initial jumps."""
@@ -1644,7 +1657,7 @@ class InputHooks:
             if dx != 0 or dy != 0:
                 self._dx += dx
                 self._dy += dy
-                self._raw_input_active_deltas = True
+                self._last_raw_input_time = time.monotonic()
 
     def _handle_raw_input(self, lParam: int) -> None:
         """Extract relative or absolute hardware mouse deltas from WM_INPUT (UI-04)."""
@@ -1802,7 +1815,7 @@ class InputHooks:
                     with self._lock:
                         if wParam in _KEY_DOWN_MSGS and not self._f8_held:
                             self._f8_held = True
-                            self._toggle_requested = True
+                            self._toggle_requested = not self._toggle_requested
                             if (
                                 self._worker_thread is not None
                                 and self._worker_thread.is_alive()
@@ -2139,17 +2152,18 @@ class InputHooks:
                 if not self._active or self._clutch_active:
                     pass_through_locked = True
                 else:
-                    # ── Movement → swallowed when active; fallback deltas if Raw Input has no deltas ──
+                    # ── Movement → swallowed when active; fallback deltas if Raw Input is absent/stale ──
                     if msg == WM_MOUSEMOVE:
                         if (
-                            not self._raw_input_registered or not self._raw_input_active_deltas
+                            not self._raw_input_registered
+                            or (time.monotonic() - self._last_raw_input_time) > 0.15
                         ) and self._center_pt is not None:
                             cx, cy = self._center_pt
                             dx = mouse.pt.x - cx
                             dy = mouse.pt.y - cy
-                            if abs(dx) <= 500 and abs(dy) <= 500:
-                                self._dx += dx
-                                self._dy += dy
+                            if abs(dx) <= 1200 and abs(dy) <= 1200:
+                                self._dx += max(-500, min(500, dx))
+                                self._dy += max(-500, min(500, dy))
                         return 1
 
                     # ── Standard buttons down (including double-clicks) ──

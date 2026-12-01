@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import ctypes
 import ctypes.wintypes as wt
@@ -145,10 +146,12 @@ class SimulatedHighResTimer:
         clock: VirtualClock,
         hz: float = 125.0,
         max_ticks: int = 200_000,
+        dt_overrides: collections.deque[float] | None = None,
     ) -> None:
         self._clock = clock
         self._dt: float = 1.0 / float(hz)
         self._max_ticks: int = int(max_ticks)
+        self._dt_overrides = dt_overrides
         self._ticks: int = 0
         self._is_active: bool = False
 
@@ -170,8 +173,9 @@ class SimulatedHighResTimer:
         if self._ticks > self._max_ticks:
             self._clock.request_stop(f"hard tick cap reached ({self._max_ticks})")
             raise SimulationStop(self._clock.stop_reason)
-        self._clock.advance(self._dt)
-        return self._dt
+        step_dt = self._dt_overrides.popleft() if self._dt_overrides else self._dt
+        self._clock.advance(step_dt)
+        return step_dt
 
 
 @dataclass
@@ -449,6 +453,7 @@ class HeadlessWin32Environment:
         self.clip_calls: list[tuple[float, tuple[int, int, int, int] | None]] = []
 
         self.slot0_occupied: bool = False
+        self.dt_overrides: collections.deque[float] = collections.deque()
         self.overlay_history: list[OverlaySnapshot] = []
         self.active_hooks: input_hooks.InputHooks | None = None
         self.fake_user32 = _FakeUser32(self)
@@ -696,7 +701,10 @@ class HeadlessWin32Environment:
                 main_mod,
                 "HighResTimer",
                 side_effect=lambda hz=report_hz: SimulatedHighResTimer(
-                    self.clock, hz=hz, max_ticks=max_ticks
+                    self.clock,
+                    hz=hz,
+                    max_ticks=max_ticks,
+                    dt_overrides=self.dt_overrides,
                 ),
             ),
             patch.object(main_mod, "verify_system_requirements", return_value=True),

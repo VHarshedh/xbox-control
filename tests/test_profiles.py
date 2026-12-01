@@ -1552,3 +1552,61 @@ class TestMouseStickConfig:
         )
         assert prof._hold_counters[vg.XUSB_BUTTON.XUSB_GAMEPAD_A] == 19
         assert prof._wheel_up_ticks == 15
+
+    def test_rapid_triple_tap_preserves_all_three_pulses_with_release_gaps(self) -> None:
+        """Rapid F/R/Right taps (< 80 ms apart) must not coalesce into a single hold."""
+        shooter_path = Path(__file__).parents[1] / "profiles" / "shooter.json"
+        prof = ProfileManager.load_profile(shooter_path)
+        mock_gamepad = MagicMock()
+
+        def count_edges(report_hz: int, press_ticks: set[int], total_ticks: int) -> int:
+            prof.reset_controls(mock_gamepad)
+            r3 = vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_THUMB
+            states: list[bool] = []
+            for tick in range(total_ticks):
+                mock_gamepad.reset_mock()
+                keys = {ord("F")} if tick in press_ticks else set()
+                prof.apply_buttons(
+                    gamepad=mock_gamepad,
+                    keys_pressed=keys,
+                    lbutton=False,
+                    rbutton=False,
+                    mbutton=False,
+                    report_hz=report_hz,
+                )
+                states.append(prof.is_button_active(r3))
+            return sum(1 for i, s in enumerate(states) if s and (i == 0 or not states[i - 1]))
+
+        # 3 rapid taps every 8 ticks (64 ms at 125 Hz)
+        assert count_edges(125, {0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19}, 60) == 3
+        # 3 rapid taps every 16 ticks (64 ms at 250 Hz)
+        assert count_edges(
+            250,
+            set(range(0, 8)) | set(range(16, 24)) | set(range(32, 40)),
+            120,
+        ) == 3
+
+    def test_dpad_opposite_reversal_and_finger_roll_never_emit_socd(self) -> None:
+        """Rapid D-Pad reversal and simultaneous opposite keys must never assert both directions."""
+        shooter_path = Path(__file__).parents[1] / "profiles" / "shooter.json"
+        prof = ProfileManager.load_profile(shooter_path)
+        mock_gamepad = MagicMock()
+        vk_left, vk_right = 0x25, 0x27
+        d_left = vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_LEFT
+        d_right = vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_RIGHT
+
+        # 1. Rapid reversal (Left 4 ticks, gap 2 ticks, Right 6 ticks) must not overlap L+R
+        for tick in range(25):
+            keys = set()
+            if tick < 4:
+                keys.add(vk_left)
+            elif 6 <= tick < 12:
+                keys.add(vk_right)
+            prof.apply_buttons(mock_gamepad, keys, False, False, False, report_hz=125)
+            assert not (prof.is_button_active(d_left) and prof.is_button_active(d_right))
+
+        # 2. Simultaneous physical Left + Right neutralizes both cardinals
+        prof.reset_controls(mock_gamepad)
+        prof.apply_buttons(mock_gamepad, {vk_left, vk_right}, False, False, False, report_hz=125)
+        assert not prof.is_button_active(d_left)
+        assert not prof.is_button_active(d_right)

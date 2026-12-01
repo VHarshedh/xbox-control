@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import inspect
 import logging
+import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -657,7 +658,7 @@ class TestMouseTrackingAndRecentering:
         hooks = InputHooks()
         hooks._active = True
         hooks._raw_input_registered = True
-        hooks._raw_input_active_deltas = True
+        hooks._last_raw_input_time = time.monotonic()
         hooks._center_pt = (100, 100)
         hooks._last_pt = (100, 100)
 
@@ -689,7 +690,7 @@ class TestMouseTrackingAndRecentering:
         hooks = InputHooks()
         hooks._active = True
         hooks._raw_input_registered = True
-        hooks._raw_input_active_deltas = True
+        hooks._last_raw_input_time = time.monotonic()
         hooks._center_pt = (960, 540)
         hooks._last_pt = (960, 540)
         hooks._recenter_threshold = 150
@@ -1643,7 +1644,7 @@ class TestLiveGameplayBugFixes:
             hooks.activate()
 
         assert hooks._center_pt == (960, 540)
-        assert hooks._raw_input_active_deltas is False
+        assert hooks._last_raw_input_time == 0.0
 
         ms = MSLLHOOKSTRUCT()
         ms.flags = 0
@@ -1655,29 +1656,41 @@ class TestLiveGameplayBugFixes:
         assert hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms)) == 1
         assert hooks.consume_mouse_delta() == (25, -20)
 
-        # 2. Absurd jump (> 500 px) is ignored cleanly
-        ms.pt.x = 1600
+        # 2. Fast flick (500 < dx <= 1200) clamps to [-500, 500]; teleport (> 1200) is ignored
+        ms.pt.x = 1600  # dx = 640 -> clamped to 500
+        ms.pt.y = 540
+        assert hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms)) == 1
+        assert hooks.consume_mouse_delta() == (500, 0)
+
+        ms.pt.x = 2300  # dx = 1340 > 1200 -> ignored
         ms.pt.y = 540
         assert hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms)) == 1
         assert hooks.consume_mouse_delta() == (0, 0)
 
-        # 3. Raw Input registered, but no deltas delivered yet (e.g. Precision Touchpad) -> fallback works
+        # 3. Raw Input registered, but no recent deltas -> fallback works
         hooks._raw_input_registered = True
-        hooks._raw_input_active_deltas = False
+        hooks._last_raw_input_time = 0.0
         ms.pt.x = 970
         ms.pt.y = 555
         assert hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms)) == 1
         assert hooks.consume_mouse_delta() == (10, 15)
 
-        # 4. Once Raw Input records a non-zero delta, WM_MOUSEMOVE stops double-counting
+        # 4. Once Raw Input records a non-zero delta, WM_MOUSEMOVE stops double-counting within 150ms
         hooks._record_raw_mouse_delta(8, -4)
-        assert hooks._raw_input_active_deltas is True
+        assert hooks._last_raw_input_time > 0.0
         assert hooks.consume_mouse_delta() == (8, -4)
 
         ms.pt.x = 980
         ms.pt.y = 540
         assert hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms)) == 1
         assert hooks.consume_mouse_delta() == (0, 0)
+
+        # 5. After > 150ms without Raw Input, WM_MOUSEMOVE fallback seamlessly resumes (hybrid USB -> touchpad)
+        hooks._last_raw_input_time = time.monotonic() - 0.20
+        ms.pt.x = 980
+        ms.pt.y = 530
+        assert hooks._mouse_ll_proc(0, WM_MOUSEMOVE, ctypes.addressof(ms)) == 1
+        assert hooks.consume_mouse_delta() == (20, -10)
 
     def test_raw_input_setup_failures_log_warnings(self, caplog: Any) -> None:
         """CreateWindowExW and RegisterRawInputDevices failures emit clear warnings."""
@@ -1825,5 +1838,82 @@ class TestLiveGameplayBugFixes:
         hooks._active = True
         assert hooks.check_hook_health() is False
         assert hooks.active is False
+
+    def test_activate_centers_cursor_synchronously_before_getcursorpos(self) -> None:
+        """activate() runs SetCursorPos before reading GetCursorPos even when _worker_thread is alive."""
+        hooks = InputHooks(allow_any_window=True)
+        mock_worker = MagicMock()
+        mock_worker.is_alive.return_value = True
+        hooks._worker_thread = mock_worker
+
+        cursor_pos = [100, 100]  # Starts far off-center!
+
+        def fake_metrics(n: int) -> int:
+            if n in (0, 78):
+                return 1920
+            if n in (1, 79):
+                return 1080
+            return 0
+
+        def fake_set_cursor(x: int, y: int) -> int:
+            cursor_pos[0] = x
+            cursor_pos[1] = y
+            return 1
+
+        def fake_get_cursor(pt_ref: Any) -> int:
+            obj = getattr(pt_ref, "_obj", getattr(pt_ref, "contents", pt_ref))
+            obj.x = cursor_pos[0]
+            obj.y = cursor_pos[1]
+            return 1
+
+        with (
+            patch.object(input_hooks._user32, "GetForegroundWindow", return_value=0x1000),
+            patch.object(input_hooks._user32, "GetSystemMetrics", side_effect=fake_metrics),
+            patch.object(input_hooks._user32, "SetCursorPos", side_effect=fake_set_cursor),
+            patch.object(input_hooks._user32, "GetCursorPos", side_effect=fake_get_cursor),
+            patch.object(input_hooks._user32, "ClipCursor", return_value=True),
+        ):
+            hooks.activate()
+
+        assert hooks._center_pt == (960, 540)
+        assert hooks._last_pt == (960, 540)
+
+    def test_rapid_double_f8_preserves_xor_toggle_parity(self) -> None:
+        """Two rapid F8 taps before process_pending_actions() drains cancel out via XOR parity."""
+        hooks = InputHooks(allow_any_window=True)
+        kbd = KBDLLHOOKSTRUCT(vkCode=VK_F8, flags=0)
+
+        with (
+            patch.object(hooks, "activate") as mock_activate,
+            patch.object(input_hooks._user32, "CallNextHookEx", return_value=0),
+        ):
+            hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd))
+            hooks._keyboard_ll_proc(0, WM_KEYUP, ctypes.addressof(kbd))
+            hooks._keyboard_ll_proc(0, WM_KEYDOWN, ctypes.addressof(kbd))
+            hooks._keyboard_ll_proc(0, WM_KEYUP, ctypes.addressof(kbd))
+            assert hooks._toggle_requested is False
+            hooks.process_pending_actions()
+            mock_activate.assert_not_called()
+
+    def test_proc_name_cache_is_bounded_and_prunes_expired(self) -> None:
+        """_PROC_NAME_CACHE stays bounded at <= 256 entries across > 256 transient PIDs."""
+        input_hooks._PROC_NAME_CACHE.clear()
+        try:
+            with (
+                patch.object(input_hooks._kernel32, "OpenProcess", return_value=1),
+                patch.object(input_hooks._kernel32, "CloseHandle", return_value=1),
+                patch.object(
+                    input_hooks._kernel32,
+                    "QueryFullProcessImageNameW",
+                    side_effect=lambda _h, _f, buf, sz: (
+                        setattr(buf, "value", "C:\\Windows\\notepad.exe") or True
+                    ),
+                ),
+            ):
+                for pid in range(1, 320):
+                    assert input_hooks.get_process_image_name(pid) == "notepad.exe"
+                    assert len(input_hooks._PROC_NAME_CACHE) <= 256
+        finally:
+            input_hooks._PROC_NAME_CACHE.clear()
 
 

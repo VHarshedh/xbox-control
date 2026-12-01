@@ -871,6 +871,7 @@ def run_mapper(argv: list[str] | None = None) -> int:
         active_ticks = 0
         wakeup_ticks_remaining: int = 0
         wakeup_button_held: bool = False
+        wakeup_has_a: bool = False
         last_idle_wake_time: float = time.monotonic()
         prev_fg_exe: str = ""
         clutch_engaged: bool = False
@@ -911,7 +912,12 @@ def run_mapper(argv: list[str] | None = None) -> int:
                                 gamepad.release_button(
                                     button=vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB
                                 )
+                            if wakeup_has_a and not profile_mgr.current_profile.is_button_active(
+                                vg.XUSB_BUTTON.XUSB_GAMEPAD_A
+                            ):
+                                gamepad.release_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
                             wakeup_button_held = False
+                        wakeup_has_a = False
                         profile_mgr.current_profile.reset_controls(gamepad)
                         hooks.reset_held_inputs()
                         stick_swap_override = False
@@ -941,6 +947,8 @@ def run_mapper(argv: list[str] | None = None) -> int:
                     try:
                         stick_swap_override = not stick_swap_override
                         prof = profile_mgr.current_profile
+                        prof.mapper.reset()
+                        hooks.consume_mouse_delta()
                         effective_mouse_stick = (
                             ("left" if prof.stick_config.mouse_stick == "right" else "right")
                             if stick_swap_override
@@ -969,19 +977,6 @@ def run_mapper(argv: list[str] | None = None) -> int:
                         )
                     except Exception as swap_exc:
                         logger.warning("Error swapping sticks: %s", swap_exc)
-
-                # ── Controller wakeup hotkey check (F7 consumed from hook thread) ──
-                if hooks.consume_wake_pulse() is True:
-                    try:
-                        wakeup_ticks_remaining = WAKEUP_PULSE_TICKS
-                        gamepad.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB)
-                        gamepad.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
-                        gamepad.update()
-                        wakeup_button_held = True
-                        print("[WAKE] Controller wakeup pulse sent (L3 + A)", flush=True)
-                        logger.debug("Manual F7 controller wakeup pulse triggered.")
-                    except Exception as wake_exc:
-                        logger.warning("Error triggering manual wakeup pulse: %s", wake_exc)
 
                 blocked_proc = (
                     hooks.consume_blocked_process()
@@ -1014,6 +1009,7 @@ def run_mapper(argv: list[str] | None = None) -> int:
                             profile_mgr.current_profile.mapper.reset()
                             wakeup_ticks_remaining = WAKEUP_PULSE_TICKS
                             wakeup_button_held = False
+                            wakeup_has_a = False
                             last_controller_state = None
                             ticks_since_update = 0
                             active_ticks = 0
@@ -1037,7 +1033,12 @@ def run_mapper(argv: list[str] | None = None) -> int:
                                     gamepad.release_button(
                                         button=vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB
                                     )
+                                if wakeup_has_a and not profile_mgr.current_profile.is_button_active(
+                                    vg.XUSB_BUTTON.XUSB_GAMEPAD_A
+                                ):
+                                    gamepad.release_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
                                 wakeup_button_held = False
+                            wakeup_has_a = False
                             profile_mgr.current_profile.reset_controls(gamepad)
                             gamepad.reset()
                             gamepad.update()
@@ -1066,6 +1067,20 @@ def run_mapper(argv: list[str] | None = None) -> int:
                     except Exception as trans_exc:
                         logger.warning("Error during state transition: %s", trans_exc)
                     was_active = active
+
+                # ── Active controller wakeup hotkey check (F7; inactive path handles its own F7) ──
+                if active and hooks.consume_wake_pulse() is True:
+                    try:
+                        wakeup_ticks_remaining = WAKEUP_PULSE_TICKS
+                        wakeup_has_a = True
+                        gamepad.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB)
+                        gamepad.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
+                        gamepad.update()
+                        wakeup_button_held = True
+                        print("[WAKE] Controller wakeup pulse sent (L3 + A)", flush=True)
+                        logger.debug("Manual F7 controller wakeup pulse triggered.")
+                    except Exception as wake_exc:
+                        logger.warning("Error triggering manual wakeup pulse: %s", wake_exc)
 
                 # ── Inactive idle path: save CPU cycles but keep controller alive in browser ──
                 if not active:
@@ -1359,9 +1374,11 @@ def run_mapper(argv: list[str] | None = None) -> int:
                         report_hz=report_hz,
                     )
 
-                    # Chromium GamepadProvider button user-gesture wakeup (L3 pulse on F8)
+                    # Chromium GamepadProvider button user-gesture wakeup (L3 on F8, L3+A on F7)
                     if wakeup_pulse_active:
                         gamepad.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB)
+                        if wakeup_has_a:
+                            gamepad.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
                         wakeup_button_held = True
                     elif wakeup_button_held:
                         if not prof.is_button_active(vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB):
@@ -1369,6 +1386,7 @@ def run_mapper(argv: list[str] | None = None) -> int:
                         if not prof.is_button_active(vg.XUSB_BUTTON.XUSB_GAMEPAD_A):
                             gamepad.release_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
                         wakeup_button_held = False
+                        wakeup_has_a = False
 
                     # E. Commit report to ViGEmBus if state changed or heartbeat reached
                     rep = getattr(gamepad, "report", None)

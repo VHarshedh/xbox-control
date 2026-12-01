@@ -430,8 +430,9 @@ class OskNavigator:
         """Advance the OSK state machine by dt seconds.
 
         Enforces:
-        - Hold duration (40 ms) where button is pressed.
-        - Release gap (40 ms) where all buttons are released.
+        - Hold duration (50 ms default) where button is pressed.
+        - Release gap (50 ms default) where all buttons are released.
+        - At most one state transition per tick so stall frames never drop pulses.
 
         Args:
             gamepad: Virtual controller instance (vgamepad or mock).
@@ -454,47 +455,35 @@ class OskNavigator:
             self._timer = 0.0
             self._press(gamepad, self._current_action.button)
 
-        remaining = dt
-        while remaining > 0 and self._current_action is not None:
-            if self._state == OskState.HOLD:
-                needed = self._hold_duration - self._timer
-                if remaining < needed:
-                    self._timer += remaining
-                    remaining = 0.0
+        if self._state == OskState.HOLD and self._current_action is not None:
+            self._timer += dt
+            if self._timer >= self._hold_duration - 1e-12:
+                self._timer = 0.0
+                self._release(gamepad, self._current_action.button)
+                self._state = OskState.GAP
+                if self._current_action.is_submit:
+                    self._has_submitted = True
+                return self.is_busy()
+
+        elif self._state == OskState.GAP and self._current_action is not None:
+            self._timer += dt
+            if self._timer >= self._gap_duration - 1e-12:
+                self._timer = 0.0
+
+                # Action finished: update cursor position
+                if self._current_action.target_pos is not None:
+                    self._cursor_row, self._cursor_col = self._current_action.target_pos
+
+                self._current_action = None
+
+                # Check for subsequent action
+                self._load_next_action()
+                if self._current_action is not None:
+                    self._state = OskState.HOLD
+                    self._press(gamepad, self._current_action.button)
                 else:
-                    remaining -= needed
-                    self._timer = 0.0
-                    self._release(gamepad, self._current_action.button)
-                    self._state = OskState.GAP
-                    if self._current_action.is_submit:
-                        self._has_submitted = True
-
-            elif self._state == OskState.GAP:
-                needed = self._gap_duration - self._timer
-                if remaining < needed:
-                    self._timer += remaining
-                    remaining = 0.0
-                else:
-                    remaining -= needed
-                    self._timer = 0.0
-
-                    # Action finished: update cursor position
-                    if self._current_action.target_pos is not None:
-                        self._cursor_row, self._cursor_col = self._current_action.target_pos
-
-                    self._current_action = None
-
-                    # Check for subsequent action
-                    self._load_next_action()
-                    if self._current_action is not None:
-                        self._state = OskState.HOLD
-                        self._press(gamepad, self._current_action.button)
-                    else:
-                        self._state = OskState.IDLE
-                        remaining = 0.0
-
-            elif self._state == OskState.IDLE:
-                remaining = 0.0
+                    self._state = OskState.IDLE
+                return self.is_busy()
 
         return self.is_busy()
 

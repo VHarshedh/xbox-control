@@ -2323,3 +2323,157 @@ class TestMouseStickRouting:
             # (Verify via pad_2 update calls succeeding cleanly)
             assert pad_2.update.call_count >= 1
 
+    def test_active_f7_wake_sustains_a_and_l3_across_wakeup_ticks(self) -> None:
+        """Verify F7 explicit wake while active sustains both L3 and A across WAKEUP_PULSE_TICKS."""
+        with (
+            patch("main.verify_system_requirements", return_value=True),
+            patch("vgamepad.VX360Gamepad") as mock_pad_cls,
+            patch("main.InputHookManager") as mock_hooks,
+            patch("main.HighResTimer") as mock_timer,
+        ):
+            pad_instance = mock_pad_cls.return_value
+            hooks_inst = mock_hooks.return_value
+            hooks_inst.active = True
+            hooks_inst.is_healthy = True
+            hooks_inst.check_foreground_window.return_value = True
+            hooks_inst.consume_mouse_delta.return_value = (0, 0)
+            hooks_inst.get_keys_pressed.return_value = set()
+            hooks_inst.get_mouse_buttons.return_value = (False, False, False, False, False)
+            hooks_inst.consume_wheel_delta.return_value = 0
+            hooks_inst.consume_profile_cycle.return_value = False
+            hooks_inst.consume_stick_swap.return_value = False
+            hooks_inst.is_osk_mode.return_value = False
+            hooks_inst.clutch_active = False
+
+            f7_events = [True] + [False] * 12
+            hooks_inst.consume_wake_pulse.side_effect = lambda: (
+                f7_events.pop(0) if f7_events else False
+            )
+
+            timer_inst = mock_timer.return_value
+            tick_count = 0
+
+            def fake_wait() -> float:
+                nonlocal tick_count
+                tick_count += 1
+                if tick_count > WAKEUP_PULSE_TICKS + 1:
+                    raise KeyboardInterrupt
+                return 0.008
+
+            timer_inst.wait.side_effect = fake_wait
+
+            with patch("time.sleep"):
+                ret = run_mapper(["--profile", "Shooter"])
+                assert ret == 0
+
+            a_press_count = sum(
+                1
+                for c in pad_instance.press_button.call_args_list
+                if c == ((), {"button": vg.XUSB_BUTTON.XUSB_GAMEPAD_A})
+            )
+            assert a_press_count >= WAKEUP_PULSE_TICKS
+
+    def test_f10_stick_swap_resets_mapper_momentum_and_deltas(self) -> None:
+        """Verify F10 stick swap discards prior stick EMA momentum and queued deltas."""
+        with (
+            patch("main.verify_system_requirements", return_value=True),
+            patch("vgamepad.VX360Gamepad") as mock_pad_cls,
+            patch("main.InputHookManager") as mock_hooks,
+            patch("main.HighResTimer") as mock_timer,
+        ):
+            pad_instance = mock_pad_cls.return_value
+            hooks_inst = mock_hooks.return_value
+            hooks_inst.active = True
+            hooks_inst.is_healthy = True
+            hooks_inst.check_foreground_window.return_value = True
+            hooks_inst.get_keys_pressed.return_value = set()
+            hooks_inst.get_mouse_buttons.return_value = (False, False, False, False, False)
+            hooks_inst.consume_wheel_delta.return_value = 0
+            hooks_inst.consume_profile_cycle.return_value = False
+            hooks_inst.consume_wake_pulse.return_value = False
+            hooks_inst.is_osk_mode.return_value = False
+            hooks_inst.clutch_active = False
+
+            # Tick 1: strong RS mouse move; Tick 2: F10 swaps to LS with zero new mouse move
+            deltas = [(300, 0), (999, 0), (0, 0), (0, 0)]
+            swaps = [False, True, False, False]
+            hooks_inst.consume_mouse_delta.side_effect = lambda: deltas.pop(0) if deltas else (0, 0)
+            hooks_inst.consume_stick_swap.side_effect = lambda: swaps.pop(0) if swaps else False
+
+            timer_inst = mock_timer.return_value
+            tick_count = 0
+
+            def fake_wait() -> float:
+                nonlocal tick_count
+                tick_count += 1
+                if tick_count > 3:
+                    raise KeyboardInterrupt
+                return 0.008
+
+            timer_inst.wait.side_effect = fake_wait
+
+            with patch("time.sleep"):
+                ret = run_mapper(["--profile", "Shooter"])
+                assert ret == 0
+
+            # Every left_joystick call after F10 (without new mouse delta) must stay (0, 0)
+            for call_args in pad_instance.left_joystick.call_args_list:
+                assert call_args == ((), {"x_value": 0, "y_value": 0})
+
+    def test_inactive_f7_wake_releases_a_and_l3_after_pulse(self) -> None:
+        """Verify F7 while inactive uses idle pulse state machine and releases both L3 and A."""
+
+        def set_chrome_pid(hwnd: Any, pid_ref: Any) -> int:
+            pid_obj = getattr(pid_ref, "_obj", getattr(pid_ref, "contents", None))
+            if pid_obj is not None:
+                pid_obj.value = 7777
+            return 1
+
+        with (
+            patch("main.verify_system_requirements", return_value=True),
+            patch("vgamepad.VX360Gamepad") as mock_pad_cls,
+            patch("main.InputHookManager") as mock_hooks,
+            patch("main.HighResTimer"),
+            patch("main.get_process_image_name", return_value="chrome.exe"),
+            patch.object(main._user32, "GetForegroundWindow", return_value=6000),
+            patch.object(main._user32, "GetWindowThreadProcessId", side_effect=set_chrome_pid),
+            patch("main.StatusOverlay"),
+        ):
+            pad_instance = mock_pad_cls.return_value
+            hooks_inst = mock_hooks.return_value
+            hooks_inst.active = False
+            hooks_inst.is_healthy = True
+            hooks_inst.consume_profile_cycle.return_value = False
+            hooks_inst.consume_stick_swap.return_value = False
+            hooks_inst.consume_blocked_process.return_value = None
+            f7_events = [True, False, False]
+            hooks_inst.consume_wake_pulse.side_effect = lambda: (
+                f7_events.pop(0) if f7_events else False
+            )
+
+            loop_count = 0
+
+            def fake_sleep(duration: float) -> None:
+                nonlocal loop_count
+                loop_count += 1
+                if loop_count > 2:
+                    raise KeyboardInterrupt
+
+            with patch("time.sleep", side_effect=fake_sleep), patch("time.monotonic") as mock_mono:
+                mock_mono.side_effect = [10.0, 10.0, 10.05, 10.10]
+                ret = run_mapper(["--profile", "Shooter"])
+                assert ret == 0
+
+            assert (
+                (),
+                {"button": vg.XUSB_BUTTON.XUSB_GAMEPAD_A},
+            ) in pad_instance.press_button.call_args_list
+            assert (
+                (),
+                {"button": vg.XUSB_BUTTON.XUSB_GAMEPAD_A},
+            ) in pad_instance.release_button.call_args_list
+            assert (
+                (),
+                {"button": vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB},
+            ) in pad_instance.release_button.call_args_list
+

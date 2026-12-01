@@ -184,8 +184,17 @@ _UNSUPPORTED_CONTROLLER_TOKENS: frozenset[str] = frozenset(
 INV_SQRT2: float = 1.0 / math.sqrt(2.0)
 
 MIN_BUTTON_HOLD_TICKS: int = 10
+_MIN_COMBO_TAP_TICKS: int = 6
+_REPRESS_GAP_TICKS: int = 6
 _WHEEL_HOLD_TICKS: int = 8
 _WHEEL_GAP_TICKS: int = 6
+
+_DPAD_OPPOSITES: dict[vg.XUSB_BUTTON, vg.XUSB_BUTTON] = {
+    vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_LEFT: vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_RIGHT,
+    vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_RIGHT: vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_LEFT,
+    vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_UP: vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_DOWN,
+    vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_DOWN: vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_UP,
+}
 
 
 def _reject_non_finite(val: str) -> None:
@@ -454,6 +463,9 @@ class Profile:
         "_wheel_down_queue",
         "_wheel_down_gap",
         "_hold_counters",
+        "_hold_elapsed",
+        "_repress_queues",
+        "_release_gaps",
         "_prev_physical_targets",
         "_active_buttons",
         "_physical_targets",
@@ -495,6 +507,9 @@ class Profile:
         self._wheel_down_queue: int = 0
         self._wheel_down_gap: int = 0
         self._hold_counters: dict[str | vg.XUSB_BUTTON, int] = {}
+        self._hold_elapsed: dict[str | vg.XUSB_BUTTON, int] = {}
+        self._repress_queues: dict[str | vg.XUSB_BUTTON, int] = {}
+        self._release_gaps: dict[str | vg.XUSB_BUTTON, int] = {}
         self._prev_physical_targets: set[str | vg.XUSB_BUTTON] = set()
         self._active_buttons: set[vg.XUSB_BUTTON] = set()
         self._physical_targets: set[str | vg.XUSB_BUTTON] = set()
@@ -589,6 +604,24 @@ class Profile:
         ly = max(-32768, min(32767, ly))
         return (lx, ly)
 
+    def _clear_stale_opposite_dpad(
+        self,
+        tgt: str | vg.XUSB_BUTTON,
+        physical_targets: set[str | vg.XUSB_BUTTON],
+        active_buttons: set[vg.XUSB_BUTTON] | None = None,
+    ) -> None:
+        """Cancel stale hold state for the opposite D-Pad direction unless physically held."""
+        if not isinstance(tgt, vg.XUSB_BUTTON):
+            return
+        opp = _DPAD_OPPOSITES.get(tgt)
+        if opp is not None and opp not in physical_targets:
+            self._hold_counters.pop(opp, None)
+            self._hold_elapsed.pop(opp, None)
+            self._release_gaps.pop(opp, None)
+            self._repress_queues.pop(opp, None)
+            if active_buttons is not None:
+                active_buttons.discard(opp)
+
     def apply_buttons(
         self,
         gamepad: vg.VX360Gamepad,
@@ -612,11 +645,21 @@ class Profile:
         eff_hz = float(report_hz) if (dt is None or dt <= 0.0) else (1.0 / dt)
         tick_scale = max(1, round(eff_hz / 125.0))
         min_hold_ticks = MIN_BUTTON_HOLD_TICKS * tick_scale
+        min_tap_ticks = _MIN_COMBO_TAP_TICKS * tick_scale
+        repress_gap_ticks = _REPRESS_GAP_TICKS * tick_scale
         wheel_hold_ticks = _WHEEL_HOLD_TICKS * tick_scale
         wheel_gap_ticks = _WHEEL_GAP_TICKS * tick_scale
 
-        # Update wheel queue and ticks
+        # Update wheel queue and ticks (cancel opposite D-Pad wheel pulse to prevent SOCD overlap)
         if wheel_delta > 0:
+            if any(
+                isinstance(u, vg.XUSB_BUTTON)
+                and _DPAD_OPPOSITES.get(u) in self._mouse_targets["wheel_down"]
+                for u in self._mouse_targets["wheel_up"]
+            ):
+                self._wheel_down_ticks = 0
+                self._wheel_down_queue = 0
+                self._wheel_down_gap = 0
             notches = max(1, abs(wheel_delta) // 120)
             if self._wheel_up_ticks == 0 and self._wheel_up_gap == 0:
                 self._wheel_up_ticks = wheel_hold_ticks
@@ -624,6 +667,14 @@ class Profile:
             else:
                 self._wheel_up_queue = min(5, self._wheel_up_queue + notches)
         elif wheel_delta < 0:
+            if any(
+                isinstance(d, vg.XUSB_BUTTON)
+                and _DPAD_OPPOSITES.get(d) in self._mouse_targets["wheel_up"]
+                for d in self._mouse_targets["wheel_down"]
+            ):
+                self._wheel_up_ticks = 0
+                self._wheel_up_queue = 0
+                self._wheel_up_gap = 0
             notches = max(1, abs(wheel_delta) // 120)
             if self._wheel_down_ticks == 0 and self._wheel_down_gap == 0:
                 self._wheel_down_ticks = wheel_hold_ticks
@@ -673,21 +724,59 @@ class Profile:
             if vk in keys:
                 physical_targets.update(targets)
 
-        # ── Sub-frame hold counters ──
-        # Initialize hold counter only on rising edge (transition from not pressed to pressed)
+        # ── Sub-frame hold counters, rapid re-press queue, and D-Pad SOCD ──
+        # Cancel stale artificial hold on an opposite D-Pad direction when reversing quickly
+        for tgt in physical_targets:
+            self._clear_stale_opposite_dpad(tgt, physical_targets)
+
+        # Advance active inter-tap release gaps and start queued re-presses when ready
+        for tgt in list(self._release_gaps):
+            self._release_gaps[tgt] -= 1
+            if self._release_gaps[tgt] <= 0:
+                del self._release_gaps[tgt]
+                queued = self._repress_queues.get(tgt, 0)
+                if queued > 0:
+                    if queued == 1:
+                        del self._repress_queues[tgt]
+                        self._hold_counters[tgt] = min_hold_ticks
+                    else:
+                        self._repress_queues[tgt] = queued - 1
+                        self._hold_counters[tgt] = min_tap_ticks
+                    self._hold_elapsed[tgt] = 0
+
+        # Handle new physical rising edges without merging rapid consecutive taps
         for tgt in physical_targets:
             if tgt not in self._prev_physical_targets:
-                self._hold_counters[tgt] = min_hold_ticks
+                if tgt in self._release_gaps:
+                    self._repress_queues[tgt] = min(5, self._repress_queues.get(tgt, 0) + 1)
+                elif tgt in self._hold_counters:
+                    # Physical release + re-press happened before artificial hold floor expired:
+                    # keep this tick active (reaching >= min_tap_ticks), then force a release gap
+                    # before firing the queued press so 30/60 Hz consumers see distinct edges.
+                    elapsed = self._hold_elapsed.get(tgt, 0)
+                    remaining = max(1, min_tap_ticks - elapsed)
+                    self._hold_counters[tgt] = min(self._hold_counters[tgt], remaining)
+                    self._repress_queues[tgt] = min(5, self._repress_queues.get(tgt, 0) + 1)
+                else:
+                    self._hold_counters[tgt] = min_hold_ticks
+                    self._hold_elapsed[tgt] = 0
 
         active_physical_or_held: set[str | vg.XUSB_BUTTON] = self._active_physical_or_held
         active_physical_or_held.clear()
-        active_physical_or_held.update(physical_targets)
+        for tgt in physical_targets:
+            if tgt not in self._release_gaps and self._repress_queues.get(tgt, 0) == 0:
+                active_physical_or_held.add(tgt)
+
         for tgt in list(self._hold_counters):
             self._hold_counters[tgt] -= 1
-            if tgt not in physical_targets:
-                active_physical_or_held.add(tgt)
+            self._hold_elapsed[tgt] = self._hold_elapsed.get(tgt, 0) + 1
+            active_physical_or_held.add(tgt)
             if self._hold_counters[tgt] <= 0:
                 del self._hold_counters[tgt]
+                self._hold_elapsed.pop(tgt, None)
+                if self._repress_queues.get(tgt, 0) > 0:
+                    # Add +1 so next tick's decrement yields a full repress_gap_ticks OFF window
+                    self._release_gaps[tgt] = repress_gap_ticks + 1
 
         self._prev_physical_targets.clear()
         self._prev_physical_targets.update(physical_targets)
@@ -708,6 +797,7 @@ class Profile:
                 elif tgt == "LT":
                     lt_active = True
                 else:
+                    self._clear_stale_opposite_dpad(tgt, physical_targets, active_buttons)
                     active_buttons.add(tgt)
 
         if wheel_down_active:
@@ -717,6 +807,7 @@ class Profile:
                 elif tgt == "LT":
                     lt_active = True
                 else:
+                    self._clear_stale_opposite_dpad(tgt, physical_targets, active_buttons)
                     active_buttons.add(tgt)
 
         # ── Commit triggers ──
@@ -736,6 +827,20 @@ class Profile:
             gamepad.right_trigger(value=rt_val)
         else:
             gamepad.right_trigger(value=0)
+
+        # ── D-Pad SOCD cleaning (neutralize opposing cardinals, matching Left Stick) ──
+        if (
+            vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_LEFT in active_buttons
+            and vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_RIGHT in active_buttons
+        ):
+            active_buttons.discard(vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_LEFT)
+            active_buttons.discard(vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_RIGHT)
+        if (
+            vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_UP in active_buttons
+            and vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_DOWN in active_buttons
+        ):
+            active_buttons.discard(vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_UP)
+            active_buttons.discard(vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_DOWN)
 
         # ── Commit buttons ──
         for btn in self._all_buttons:
@@ -769,6 +874,9 @@ class Profile:
         self._wheel_down_queue = 0
         self._wheel_down_gap = 0
         self._hold_counters.clear()
+        self._hold_elapsed.clear()
+        self._repress_queues.clear()
+        self._release_gaps.clear()
         self._prev_physical_targets.clear()
         self._active_buttons.clear()
         self._physical_targets.clear()

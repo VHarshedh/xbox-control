@@ -141,15 +141,14 @@ class TestHoldTimesAndReleaseGaps:
         assert nav.timer == pytest.approx(0.030)
         mock_gamepad.release_button.assert_not_called()
 
-        # Step 3: Advance past 0.040s hold -> releases Y, enters GAP
+        # Step 3: Advance past 0.040s hold -> releases Y, enters GAP with timer reset
         nav.step(mock_gamepad, 0.020)
         assert nav.state == OskState.GAP
         mock_gamepad.release_button.assert_called_with(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_Y)
-        # 0.030 + 0.020 = 0.050s; 0.010s overflow into GAP
-        assert nav.timer == pytest.approx(0.010)
+        assert nav.timer == pytest.approx(0.0)
 
         # Step 4: Advance past 0.040s gap -> action finishes, returns to IDLE
-        busy = nav.step(mock_gamepad, 0.035)
+        busy = nav.step(mock_gamepad, 0.040)
         assert busy is False
         assert nav.state == OskState.IDLE
         assert nav.is_busy() is False
@@ -177,13 +176,16 @@ class TestHoldTimesAndReleaseGaps:
         nav.enqueue_key("w")
         assert nav.cursor == (1, 0)
 
-        # Execute DPAD_RIGHT (80ms)
-        nav.step(mock_gamepad, 0.080)
+        # Execute DPAD_RIGHT (HOLD 40ms -> GAP 40ms)
+        nav.step(mock_gamepad, 0.040)
+        assert nav.state == OskState.GAP
+        nav.step(mock_gamepad, 0.040)
         assert nav.cursor == (1, 1)  # Cursor updated to intermediate step
         mock_gamepad.press_button.assert_any_call(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_RIGHT)
 
-        # Execute A (80ms)
-        nav.step(mock_gamepad, 0.080)
+        # Execute A (HOLD 40ms -> GAP 40ms)
+        nav.step(mock_gamepad, 0.040)
+        nav.step(mock_gamepad, 0.040)
         assert nav.cursor == (1, 1)  # Cursor settled at 'w'
         assert nav.is_busy() is False
         mock_gamepad.press_button.assert_any_call(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
@@ -316,3 +318,35 @@ class TestOskMainLoopIntegration:
         first_duration = events[1][1] - events[0][1]
         # Must exceed 33.33 ms (30 Hz WebRTC frame interval)
         assert first_duration >= 0.040
+
+    def test_large_dt_stall_caps_at_single_transition(self) -> None:
+        """A 250 ms GC/thermal stall transitions at most once per step() without 0 ms pulses."""
+        nav = OskNavigator(hold_duration=0.050, gap_duration=0.050)
+        mock_gamepad = MagicMock()
+        events: list[tuple[str, Any]] = []
+        mock_gamepad.press_button.side_effect = lambda *, button: events.append(("press", button))
+        mock_gamepad.release_button.side_effect = lambda *, button: events.append(
+            ("release", button)
+        )
+
+        # 'w' requires DPAD_RIGHT then A
+        nav.enqueue_key("w")
+
+        # Tick 1: 250 ms stall from IDLE -> presses DPAD_RIGHT, releases DPAD_RIGHT, stops in GAP!
+        # Must NOT press or release A in the same tick!
+        nav.step(mock_gamepad, 0.250)
+        assert nav.state == OskState.GAP
+        assert events == [
+            ("press", vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_RIGHT),
+            ("release", vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_RIGHT),
+        ]
+
+        # Tick 2: another 250 ms stall in GAP -> transitions GAP->HOLD and presses A, stops in HOLD!
+        nav.step(mock_gamepad, 0.250)
+        assert nav.state == OskState.HOLD
+        assert events[-1] == ("press", vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
+
+        # Tick 3: normal 50 ms step releases A
+        nav.step(mock_gamepad, 0.050)
+        assert nav.state == OskState.GAP
+        assert events[-1] == ("release", vg.XUSB_BUTTON.XUSB_GAMEPAD_A)

@@ -1173,6 +1173,211 @@ def scenario_adversarial_chaos() -> list[ScenarioResult]:
     return results
 
 
+# ── Scenario 7: Adversarial Edge Cases & Race Conditions ─────────────────────
+
+
+def scenario_adversarial_edge_cases() -> ScenarioResult:
+    """Exercise off-center activate, hybrid USB->touchpad, 250ms OSK stall, 600px flick, double-F8, cache bound."""
+    name = "7. Adversarial Edge Cases & Race Conditions"
+    violations: list[InvariantViolation] = []
+    notes: list[str] = []
+    clock = VirtualClock(max_wall_seconds=15.0)
+    env = HeadlessWin32Environment(clock)
+    pool = GamepadRecorderPool(clock)
+    wall_t0 = time.perf_counter()
+
+    env.set_foreground(
+        hwnd=0x7500, pid=2000, exe_name="chrome.exe", title="Play EdgeCases | Xbox Cloud Gaming"
+    )
+    # 1. Start cursor far off-center (100, 100) before F8 activation
+    env.cursor_pt = (100, 100)
+    t0 = clock.monotonic()
+
+    t_f8_on = t0 + 0.2
+    t_hybrid_raw = t0 + 0.6
+    t_hybrid_touch = t0 + 1.1  # > 0.15s after Raw Input -> touchpad fallback engages
+    t_flick_600 = t0 + 1.8
+    t_spike_1300 = t0 + 2.4
+    t_osk_start = t0 + 3.0
+    t_double_f8 = t0 + 5.5
+    t_end = t0 + 6.2
+
+    observed_center: list[tuple[int, int] | None] = []
+    cache_sizes: list[int] = []
+
+    def _capture_center() -> None:
+        if env.active_hooks is not None:
+            observed_center.append(env.active_hooks._center_pt)
+
+    clock.schedule_at(t_f8_on, lambda: env.tap_key(input_hooks.VK_F8, hold_sec=0.04))
+    clock.schedule_at(t_f8_on + 0.15, _capture_center)
+
+    # 2. Hybrid USB Raw Input followed > 0.15s later by Precision Touchpad WM_MOUSEMOVE
+    for i in range(6):
+        clock.schedule_at(t_hybrid_raw + i * 0.016, lambda: env.inject_raw_mouse(25, 0))
+    for i in range(6):
+        clock.schedule_at(t_hybrid_touch + i * 0.016, lambda: env.inject_touchpad_mousemove(25, 0))
+
+    # 3. 600 px fast fallback flick (clamped to 500) vs 1300 px teleport spike (ignored)
+    clock.schedule_at(t_flick_600, lambda: env.inject_touchpad_mousemove(600, 0))
+    clock.schedule_at(t_spike_1300, lambda: env.inject_touchpad_mousemove(1300, 0))
+
+    # 4. OSK typing "ok\r" with a 250ms dt stall mid-queue
+    clock.schedule_at(t_osk_start, lambda: env.tap_key(input_hooks.VK_F6, hold_sec=0.04))
+    clock.schedule_at(t_osk_start + 0.1, lambda: env.tap_key(ord("O"), hold_sec=0.015))
+    clock.schedule_at(t_osk_start + 0.13, lambda: env.tap_key(ord("K"), hold_sec=0.015))
+    clock.schedule_at(
+        t_osk_start + 0.16, lambda: env.tap_key(input_hooks.VK_RETURN, hold_sec=0.015)
+    )
+    clock.schedule_at(t_osk_start + 0.25, lambda: env.dt_overrides.append(0.250))
+
+    # 5. Rapid double-F8 tap before main loop drains -> XOR parity preserves active=True
+    def _double_f8_tap() -> None:
+        env.inject_key(input_hooks.VK_F8, down=True)
+        env.inject_key(input_hooks.VK_F8, down=False)
+        env.inject_key(input_hooks.VK_F8, down=True)
+        env.inject_key(input_hooks.VK_F8, down=False)
+
+    clock.schedule_at(t_double_f8, _double_f8_tap)
+
+    # 6. Query 300 transient PIDs to verify _PROC_NAME_CACHE stays bounded <= 256
+    def _query_many_pids() -> None:
+        with env._lock:
+            for p in range(5000, 5300):
+                env._pid_exes[p] = "transient.exe"
+        for p in range(5000, 5300):
+            input_hooks.get_process_image_name(p)
+            cache_sizes.append(len(input_hooks._PROC_NAME_CACHE))
+
+    clock.schedule_at(t_double_f8 + 0.3, _query_many_pids)
+    clock.schedule_at(t_end, lambda: clock.request_stop("edge cases end"))
+
+    rc = _run_session(
+        argv=["--profile", "Shooter", "--report-hz", "125"],
+        clock=clock,
+        env=env,
+        pool=pool,
+        report_hz=125,
+    )
+    wall_dt = time.perf_counter() - wall_t0
+
+    if rc != 0:
+        violations.append(InvariantViolation(name, "CRITICAL", "Non-zero exit", f"rc={rc}"))
+
+    if observed_center != [(960, 540)]:
+        violations.append(
+            InvariantViolation(
+                name,
+                "CRITICAL",
+                "Off-center activate() recorded stale _center_pt",
+                f"Expected [(960, 540)], got {observed_center}",
+            )
+        )
+
+    consumer = WebRTCGamepadConsumer(pool.all_frames())
+    raw_max_rx = max((f.rx for f in consumer.window_frames(t_hybrid_raw, t_hybrid_raw + 0.3)), default=0)
+    touch_max_rx = max(
+        (f.rx for f in consumer.window_frames(t_hybrid_touch, t_hybrid_touch + 0.3)), default=0
+    )
+    if raw_max_rx < 3000 or touch_max_rx < 3000:
+        violations.append(
+            InvariantViolation(
+                name,
+                "HIGH",
+                "Hybrid USB -> Precision Touchpad switch failed",
+                f"raw_max_rx={raw_max_rx}, touch_max_rx={touch_max_rx}",
+            )
+        )
+
+    flick_rx = max((f.rx for f in consumer.window_frames(t_flick_600, t_flick_600 + 0.2)), default=0)
+    spike_rx = max((f.rx for f in consumer.window_frames(t_spike_1300, t_spike_1300 + 0.2)), default=0)
+    if flick_rx < 5000:
+        violations.append(
+            InvariantViolation(
+                name,
+                "MEDIUM",
+                "600px fallback flick was dropped instead of clamped",
+                f"flick_rx={flick_rx}",
+            )
+        )
+    if spike_rx != 0:
+        violations.append(
+            InvariantViolation(
+                name,
+                "MEDIUM",
+                "1300px teleport spike was not discarded",
+                f"spike_rx={spike_rx}",
+            )
+        )
+
+    txt, _pos, submitted = consumer.decode_osk_stream(30.0, t_osk_start, t_double_f8 - 0.1)
+    if txt != "ok" or not submitted:
+        violations.append(
+            InvariantViolation(
+                name,
+                "HIGH",
+                "OSK failed under 250ms dt stall",
+                f"Expected ('ok', True), decoded ({txt!r}, {submitted})",
+            )
+        )
+
+    deact_after_double_f8 = [
+        s for s in env.overlay_history if not s.active and t_double_f8 <= s.time < t_end
+    ]
+    if deact_after_double_f8:
+        violations.append(
+            InvariantViolation(
+                name,
+                "MEDIUM",
+                "Rapid double-F8 failed to preserve toggle parity",
+                f"Unexpected deactivation: {deact_after_double_f8}",
+            )
+        )
+
+    if not cache_sizes or max(cache_sizes) > 256:
+        violations.append(
+            InvariantViolation(
+                name,
+                "LOW",
+                "_PROC_NAME_CACHE exceeded bound 256",
+                f"max_size={max(cache_sizes, default=-1)}",
+            )
+        )
+
+    notes.append(f"raw_rx={raw_max_rx}, touch_rx={touch_max_rx}, flick_rx={flick_rx}, osk={txt!r}")
+    return ScenarioResult(name, clock.monotonic() - t0, wall_dt, len(pool.all_frames()), violations, notes)
+
+
+def scenario_mk1_chrome_shooter() -> list[ScenarioResult]:
+    """Run Mortal Kombat 1 in Google Chrome cloud simulation using Shooter mode (125 & 250 Hz)."""
+    from sim.mk1_chrome import find_chrome_executable, run_mk1_chrome_simulation
+
+    has_chrome = find_chrome_executable() is not None
+    out: list[ScenarioResult] = []
+    for idx, hz in enumerate((125, 250), start=1):
+        rep = run_mk1_chrome_simulation(report_hz=hz, use_real_chrome=has_chrome)
+        out.append(
+            ScenarioResult(
+                name=f"8.{idx} {rep.name}",
+                virtual_duration_sec=rep.virtual_duration_sec,
+                wall_duration_sec=rep.wall_duration_sec,
+                committed_frames=rep.committed_frames,
+                violations=[
+                    InvariantViolation(
+                        scenario=v.scenario,
+                        severity=v.severity,
+                        title=v.title,
+                        detail=v.detail,
+                        virtual_time=v.virtual_time,
+                    )
+                    for v in rep.violations
+                ],
+                notes=rep.notes,
+            )
+        )
+    return out
+
+
 def run_all_scenarios() -> list[ScenarioResult]:
     """Execute the full headless simulation suite and return all scenario results."""
     results: list[ScenarioResult] = []
@@ -1182,4 +1387,6 @@ def run_all_scenarios() -> list[ScenarioResult]:
     results.append(scenario_action_rpg_and_racing())
     results.append(scenario_osk_typing())
     results.extend(scenario_adversarial_chaos())
+    results.append(scenario_adversarial_edge_cases())
+    results.extend(scenario_mk1_chrome_shooter())
     return results
